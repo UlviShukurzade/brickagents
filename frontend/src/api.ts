@@ -1,0 +1,93 @@
+// Typed client for the Brick Agents backend.
+import type { RunEvent } from './events'
+
+export type ParamSpec = {
+  name: string
+  kind: 'text' | 'longtext' | 'int' | 'float' | 'bool' | 'choice'
+  default: unknown
+  label: string
+  help: string
+  choices: string[] | null
+  min: number | null
+  max: number | null
+  show_if: Record<string, string[]> | null
+}
+
+export type PortSpec = {
+  id: string
+  dir: 'in' | 'out'
+  kind: 'flow' | 'tools' | 'memory'
+  side: 'top' | 'bottom' | 'left' | 'right'
+  label: string
+  many: boolean
+}
+
+export type KindSpec = {
+  type: string
+  label: string
+  color: string
+  description: string
+  params: ParamSpec[]
+  ports: PortSpec[]
+  dynamic_ports: 'routes' | null
+  singleton: boolean
+}
+
+export type Catalog = { kinds: KindSpec[] }
+
+export type GraphNode = { id: string; type: string; params: Record<string, unknown>; position: { x: number; y: number } }
+export type GraphEdge = { id?: string; source: string; sourceHandle: string; target: string; targetHandle: string }
+export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
+
+export type NodeReport = { error: string | null; warning: string | null }
+export type Analysis = { ok: boolean; issues: string[]; nodes: Record<string, NodeReport>; edges_bad: string[] }
+
+export type Template = { id: string; name: string; subtitle: string; description: string; graph: Graph; recorded: string[] }
+
+export type Project = { id: string; name: string; template: string | null; graph: Graph; created?: number; updated?: number }
+export type ProjectSummary = { id: string; name: string; updated: number; template: string | null }
+
+export type RecordedRun = { draw: number; events: RunEvent[] }
+export type RecordingSet = {
+  id: string
+  name: string
+  where: string
+  model: string
+  provider: string
+  recorded_at: string
+  runs: RecordedRun[]
+}
+
+export type SystemInfo = { name: string; version: string }
+
+async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`
+    try {
+      const j = await res.json()
+      if (j.detail) msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail)
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(msg)
+  }
+  return (res.headers.get('content-type') ?? '').includes('json') ? res.json() : ((await res.text()) as T)
+}
+
+export const api = {
+  system: () => req<SystemInfo>('GET', '/api/system'),
+  catalog: () => req<Catalog>('GET', '/api/catalog'),
+  templates: () => req<Template[]>('GET', '/api/templates'),
+  recordings: (template: string) => req<RecordingSet[]>('GET', `/api/templates/${template}/recordings`),
+  analyze: (graph: Graph) => req<Analysis>('POST', '/api/analyze', graph),
+  projects: () => req<ProjectSummary[]>('GET', '/api/projects'),
+  project: (id: string) => req<Project>('GET', `/api/projects/${id}`),
+  createProject: (body: { template?: string; name?: string; graph?: Graph }) => req<Project>('POST', '/api/projects', body),
+  saveProject: (p: Pick<Project, 'id' | 'name' | 'graph'>) => req<Project>('PUT', `/api/projects/${p.id}`, p),
+  deleteProject: (id: string) => req<{ ok: boolean }>('DELETE', `/api/projects/${id}`),
+}

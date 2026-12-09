@@ -1,0 +1,40 @@
+// Plain-word cards for each kind of brick: what it does, why it matters, what to look for.
+
+export type Explainer = { what: string; why?: string; look: string }
+
+export const EXPLAIN: Record<string, Explainer> = {
+  Task: {
+    what: 'The job you give the agent. It goes to the model as the first message, right after the instructions.',
+    look: 'Every run starts from exactly these words. Ten runs of the same words can still go different ways.',
+  },
+  Model: {
+    what: 'The language model. Each turn it reads everything it is sent (the instructions, the tool descriptions, the task and everything that has happened so far) and decides one thing: ask for a tool, or answer.',
+    why: 'It remembers nothing between turns. The program sends it the whole story again, every turn. That is all it knows.',
+    look: 'Watch it go round: think, ask for a tool, read the result, think again. That circle is the whole agent.',
+  },
+  Tool: {
+    what: 'A function the model can ask for. The model never runs it. It writes a request, the program runs the tool and sends the result back as a new message.',
+    why: 'The model only knows a tool by its name and its description. Change the description and you change when it gets used.',
+    look: 'The dashed line coming back is the result going into Memory, so the model reads it on its next turn.',
+  },
+  Memory: {
+    what: "The list of messages that grows each turn: the task, the model's own earlier replies and every tool result. It doesn't think; it decides what the model is sent.",
+    why: "All of it is sent to the model again on every turn. Keep only the last few messages and anything older is gone: the model can't know it any more.",
+    look: 'Click a turn under the canvas to see exactly what was sent, piece by piece.',
+  },
+  Router: {
+    what: 'Sends the run one way or another. Each way out has words to look for in the last message; anything else goes to “otherwise”.',
+    why: 'A fixed rule is predictable. A model deciding is flexible but varies. Seeing which one you have helps you trust the run.',
+    look: 'Each line in its settings becomes a way out at the bottom of the brick.',
+  },
+  HumanCheck: {
+    what: 'Pauses the run and asks a person to approve before it goes on.',
+    why: 'Some steps should not happen without a person saying yes, like sending a message or paying.',
+    look: 'Approve carries on. Reject goes wherever you wire it, or ends the run.',
+  },
+  Stop: {
+    what: 'Where the run ends: when the model answers instead of asking for a tool, or when it reaches the turn limit.',
+    why: 'Without a limit, an agent that keeps asking for tools would keep going, and every turn costs time.',
+    look: 'Green means the answer was right, red means it was not.',
+  },
+}

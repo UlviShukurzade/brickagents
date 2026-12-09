@@ -1,0 +1,29 @@
+[project]
+name = "brickagents"
+version = "0.1.0"
+description = "Brick Agents: design AI agents visually and watch how they behave."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "pydantic>=2.6",
+]
+
+[project.scripts]
+brickagents = "brickagents.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18.1",
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["brickagents"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

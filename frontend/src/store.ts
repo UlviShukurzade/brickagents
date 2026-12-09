@@ -1,0 +1,318 @@
+import { create } from 'zustand'
+import type { Connection, Edge, EdgeChangeset, Node, NodeChangeset } from '@xyflow/react'
+import { addEdge } from '@xyflow/react'
+import { api, type Analysis, type Catalog, type Graph, type KindSpec, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
+import { at, prep, type At, type Run } from './player'
+
+export type BrickData = { kind: string; params: Record<string, unknown> }
+export type BrickNode = Node<BrickData, 'brick'>
+export type Tab = 'build' | 'test' | 'deploy'
+
+type Snapshot = { nodes: BrickNode[]; edges: Edge[] }
+
+export type Player = {
+  set: number // which recorded model
+  run: number // which run is shown on the canvas
+  mode: '1' | '10' // watch one run, or ten side by side
+  clock: number // seconds into the recording
+  playing: boolean
+  speed: number
+}
+
+type State = {
+  system: SystemInfo | null
+  catalog: Catalog | null
+  kinds: Record<string, KindSpec>
+  project: Project | null
+  nodes: BrickNode[]
+  edges: Edge[]
+  analysis: Analysis | null
+  tab: Tab
+  saving: 'idle' | 'saving' | 'saved' | 'error'
+  toast: { msg: string; kind: 'info' | 'error' | 'success' } | null
+  past: Snapshot[]
+  future: Snapshot[]
+  recordings: RecordingSet[] | null
+  player: Player
+  selTurn: number | null
+
+  init: () => Promise<void>
+  openProject: (id: string) => Promise<void>
+  setTab: (t: Tab) => void
+  notify: (msg: string, kind?: 'info' | 'error' | 'success') => void
+  onNodesChange: (c: NodeChangeset<BrickNode>) => void
+  onEdgesChange: (c: EdgeChangeset<Edge>) => void
+  onConnect: (c: Connection) => void
+  checkpoint: () => void
+  undo: () => void
+  redo: () => void
+  addBrick: (kind: string, position?: { x: number; y: number }) => string
+  updateParams: (id: string, params: Record<string, unknown>) => void
+  tidy: () => void
+  graph: () => Graph
+  setProjectName: (name: string) => void
+  setPlayer: (patch: Partial<Player>) => void
+  selectTurn: (turn: number | null) => void
+}
+
+let uid = 0
+let lastEdit = { id: '', t: 0 }
+const newId = (prefix: string) => `${prefix.toLowerCase()}-${Date.now().toString(36).slice(-4)}${(uid++).toString(36)}`
+
+export const freshPlayer: Player = { set: 0, run: 0, mode: '1', clock: 0, playing: false, speed: 4 }
+
+export function toFlow(g: Graph): { nodes: BrickNode[]; edges: Edge[] } {
+  return {
+    nodes: g.nodes.map((n) => ({ id: n.id, type: 'brick', position: n.position ?? { x: 0, y: 0 }, data: { kind: n.type, params: n.params ?? {} } })),
+    edges: g.edges.map((e, i) => ({
+      id: e.id ?? `e${i}-${e.source}-${e.target}`,
+      source: e.source,
+      sourceHandle: e.sourceHandle,
+      target: e.target,
+      targetHandle: e.targetHandle,
+    })),
+  }
+}
+
+export function fromFlow(nodes: BrickNode[], edges: Edge[]): Graph {
+  return {
+    nodes: nodes.map((n) => ({
+      id: n.id,
+      type: n.data.kind,
+      params: n.data.params,
+      position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
+    })),
+    edges: edges.map((e) => ({ id: e.id, source: e.source, sourceHandle: e.sourceHandle ?? '', target: e.target, targetHandle: e.targetHandle ?? '' })),
+  }
+}
+
+export function defaults(spec: KindSpec | undefined): Record<string, unknown> {
+  const p: Record<string, unknown> = {}
+  spec?.params.forEach((x) => (p[x.name] = x.default))
+  return p
+}
+
+/** A Router's ways out, from its settings (mirrors bricks.route_names). */
+export function routeNames(params: Record<string, unknown>): string[] {
+  const names: string[] = []
+  for (const line of String(params.routes ?? '').split('\n')) {
+    const name = line.split(':')[0].trim()
+    if (name && name !== 'otherwise' && !names.includes(name)) names.push(name)
+  }
+  return names
+}
+
+/** A brick's ports, with a Router's ways out added from its settings (mirrors bricks.ports_of). */
+export function portsOf(spec: KindSpec | undefined, params: Record<string, unknown>): PortSpec[] {
+  if (!spec) return []
+  if (spec.dynamic_ports !== 'routes') return spec.ports
+  const routes: PortSpec[] = routeNames(params).map((n) => ({ id: `route:${n}`, dir: 'out', kind: 'flow', side: 'bottom', label: n, many: false }))
+  return [spec.ports[0], ...routes, ...spec.ports.slice(1)]
+}
+
+// the loop laid out as a compass: Task above the Model, tools to its right, Memory to its left, Stop below
+const MODEL_GAP = 820
+const placeTool = (m: BrickNode, i: number, n: number) => ({ x: m.position.x + 400, y: n === 1 ? m.position.y + 20 : m.position.y - 110 + i * 230 })
+
+export const useStore = create<State>((set, get) => ({
+  system: null,
+  catalog: null,
+  kinds: {},
+  project: null,
+  nodes: [],
+  edges: [],
+  analysis: null,
+  tab: 'build',
+  saving: 'idle',
+  toast: null,
+  past: [],
+  future: [],
+  recordings: null,
+  player: freshPlayer,
+  selTurn: null,
+
+  init: async () => {
+    const [system, catalog] = await Promise.all([api.system(), api.catalog()])
+    const kinds: Record<string, KindSpec> = {}
+    catalog.kinds.forEach((k) => (kinds[k.type] = k))
+    set({ system, catalog, kinds })
+  },
+
+  openProject: async (id) => {
+    const project = await api.project(id)
+    const { nodes, edges } = toFlow(project.graph)
+    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null })
+    try {
+      localStorage.setItem('brickagents:lastProject', id)
+    } catch {
+      /* storage unavailable */
+    }
+    if (project.template) {
+      api
+        .recordings(project.template)
+        .then((recordings) => {
+          if (get().project?.id !== id) return
+          set({ recordings, player: { ...freshPlayer, playing: recordings.length > 0 } })
+        })
+        .catch(() => set({ recordings: [] }))
+    } else set({ recordings: [] })
+  },
+
+  setTab: (tab) => set({ tab }),
+
+  notify: (msg, kind = 'info') => {
+    set({ toast: { msg, kind } })
+    const current = get().toast
+    setTimeout(() => {
+      if (get().toast === current) set({ toast: null })
+    }, kind === 'error' ? 6000 : 3000)
+  },
+
+  onNodesChange: (changes) => {
+    if (changes.toArray().some((c) => c.type === 'remove')) get().checkpoint()
+    set({ nodes: changes.applyTo(get().nodes) })
+  },
+  onEdgesChange: (changes) => {
+    if (changes.toArray().some((c) => c.type === 'remove')) get().checkpoint()
+    set({ edges: changes.applyTo(get().edges) })
+  },
+  onConnect: (c) => {
+    get().checkpoint()
+    set({ edges: addEdge({ ...c, id: `e-${newId('w')}` }, get().edges) })
+  },
+
+  checkpoint: () => {
+    const { nodes, edges, past } = get()
+    set({ past: [...past.slice(-60), { nodes, edges }], future: [] })
+  },
+  undo: () => {
+    const { past, future, nodes, edges } = get()
+    const prev = past[past.length - 1]
+    if (!prev) return
+    set({ nodes: prev.nodes, edges: prev.edges, past: past.slice(0, -1), future: [{ nodes, edges }, ...future] })
+  },
+  redo: () => {
+    const { past, future, nodes, edges } = get()
+    const next = future[0]
+    if (!next) return
+    set({ nodes: next.nodes, edges: next.edges, past: [...past, { nodes, edges }], future: future.slice(1) })
+  },
+
+  addBrick: (kind, position) => {
+    const { nodes, edges, kinds } = get()
+    get().checkpoint()
+    const id = newId(kind)
+    const params = defaults(kinds[kind])
+    // clicked in the palette: put it where it belongs around the selected (or first) Model, and wire it up
+    const model = nodes.find((n) => n.selected && n.data.kind === 'Model') ?? nodes.find((n) => n.data.kind === 'Model')
+    const wires: Edge[] = []
+    const wire = (s: string, sh: string, t: string, th: string) => wires.push({ id: `e-${newId('w')}`, source: s, sourceHandle: sh, target: t, targetHandle: th })
+    const free = (nid: string, handle: string, dir: 'source' | 'target') =>
+      !edges.some((e) => (dir === 'source' ? e.source === nid && e.sourceHandle === handle : e.target === nid && e.targetHandle === handle))
+    let pos = position
+    if (!pos && model) {
+      const m = model.position
+      if (kind === 'Tool') {
+        const mine = edges.filter((e) => e.source === model.id && e.sourceHandle === 'tools').length
+        pos = { x: m.x + 400, y: m.y - 110 + mine * 230 }
+        params.name = `tool_${mine + 1}`
+        wire(model.id, 'tools', id, 'in')
+      } else if (kind === 'Memory') {
+        pos = { x: m.x - 300, y: m.y + 140 }
+        if (free(model.id, 'memory', 'target')) wire(id, 'out', model.id, 'memory')
+      } else if (kind === 'Stop') {
+        pos = { x: m.x + 20, y: m.y + 300 }
+        if (free(model.id, 'answer', 'source')) wire(model.id, 'answer', id, 'in')
+      } else if (kind === 'Task') {
+        pos = { x: m.x + 20, y: m.y - 190 }
+        wire(id, 'next', model.id, 'in')
+      } else if (kind === 'Model') {
+        pos = { x: Math.max(...nodes.map((n) => n.position.x)) + 460, y: m.y }
+      } else pos = { x: m.x + 20, y: m.y + 320 }
+    }
+    if (!pos) pos = kind === 'Model' ? { x: 280, y: 190 } : { x: 300, y: Math.max(0, ...nodes.map((n) => n.position.y)) + 200 }
+    const node: BrickNode = { id, type: 'brick', position: pos, data: { kind, params }, selected: true }
+    set({ nodes: [...nodes.map((n) => ({ ...n, selected: false })), node], edges: [...edges, ...wires] })
+    return id
+  },
+
+  updateParams: (id, params) => {
+    // coalesce rapid edits of the same brick (typing, steppers) into one undo step
+    const now = Date.now()
+    if (lastEdit.id !== id || now - lastEdit.t > 1000) get().checkpoint()
+    lastEdit = { id, t: now }
+    set({ nodes: get().nodes.map((n) => (n.id === id ? { ...n, data: { ...n.data, params: { ...n.data.params, ...params } } } : n)) })
+  },
+
+  tidy: () => {
+    get().checkpoint()
+    const { nodes, edges } = get()
+    const pos: Record<string, { x: number; y: number }> = {}
+    const out = (id: string, h: string) => edges.filter((e) => e.source === id && e.sourceHandle === h).map((e) => e.target)
+    const into = (id: string, h: string) => edges.filter((e) => e.target === id && e.targetHandle === h).map((e) => e.source)
+    const models = nodes.filter((n) => n.data.kind === 'Model').sort((a, b) => a.position.x - b.position.x)
+    models.forEach((m, i) => {
+      const mx = 280 + i * MODEL_GAP
+      pos[m.id] = { x: mx, y: 190 }
+      const tools = out(m.id, 'tools')
+      tools.forEach((t, j) => (pos[t] ??= placeTool({ ...m, position: pos[m.id] }, j, tools.length)))
+      into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 }))
+      into(m.id, 'in').forEach((t) => nodes.find((n) => n.id === t)?.data.kind === 'Task' && (pos[t] ??= { x: mx + 20, y: 0 }))
+      let y = 490
+      for (const next of out(m.id, 'answer')) {
+        if (pos[next]) continue
+        pos[next] = { x: mx + 20, y }
+        y += 170
+      }
+    })
+    let spare = 0
+    set({
+      nodes: nodes.map((n) => ({ ...n, position: pos[n.id] ?? { x: 280 + models.length * MODEL_GAP, y: 40 + 170 * spare++ } })),
+    })
+  },
+
+  graph: () => fromFlow(get().nodes, get().edges),
+
+  setProjectName: (name) => {
+    const p = get().project
+    if (p) set({ project: { ...p, name } })
+  },
+
+  setPlayer: (patch) => set({ player: { ...get().player, ...patch } }),
+  selectTurn: (turn) => {
+    set({ selTurn: turn })
+    if (turn != null) set({ nodes: get().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) })
+  },
+}))
+
+// ---------------------------------------------------------------- the player's view of the store
+export type Frame = {
+  set: RecordingSet
+  runs: Run[]
+  run: Run
+  now: At
+  clock: number
+  ten: { states: At[] } | null
+}
+
+let memo: { key: unknown[]; frame: Frame | null } = { key: [], frame: null }
+
+/** What the recording looks like right now (one object per moment, so components re-render only when it changes). */
+export function selectFrame(s: State): Frame | null {
+  const key = [s.recordings, s.player.set, s.player.run, s.player.mode, s.player.clock]
+  if (memo.key.length && key.every((k, i) => k === memo.key[i])) return memo.frame
+  let frame: Frame | null = null
+  const rs = s.recordings?.[s.player.set]
+  if (rs?.runs.length) {
+    const runs = rs.runs.map((r) => prep(r.events, r.draw))
+    const run = runs[Math.min(s.player.run, runs.length - 1)]
+    const clock = s.player.clock
+    frame = { set: rs, runs, run, now: at(run, clock), clock, ten: s.player.mode === '10' ? { states: runs.map((r) => at(r, clock)) } : null }
+  }
+  memo = { key, frame }
+  return frame
+}
+
+export const maxDur = (f: Frame | null, mode: '1' | '10') => (!f ? 0 : mode === '10' ? Math.max(...f.runs.map((r) => r.dur)) : f.run.dur)
+
+export const fmtTok = (n: number | null | undefined) => (n == null ? '–' : n.toLocaleString('en-US'))
