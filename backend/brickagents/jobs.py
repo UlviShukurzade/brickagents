@@ -44,10 +44,10 @@ def slots_for(graph: dict) -> threading.Semaphore:
 
 class Job:
     def __init__(self, project_id: str | None, graph: dict, task: str | None, draw: int, dry_run: bool, use_cache: bool,
-                 expect: dict | None = None):
+                 expect: dict | None = None, resume: dict | None = None):
         self.id = uuid.uuid4().hex[:12]
         self.project_id, self.graph, self.task = project_id, graph, task
-        self.draw, self.dry_run, self.use_cache, self.expect = draw, dry_run, use_cache, expect
+        self.draw, self.dry_run, self.use_cache, self.expect, self.resume = draw, dry_run, use_cache, expect, resume
         self.design = design_hash(graph)
         self.events: list[dict] = []
         self.partial: dict | None = None
@@ -105,7 +105,7 @@ class Job:
                 return self.cached
             runner = Runner(self.graph, emit=self.emit, task=self.task, draw=self.draw, dry_run=self.dry_run,
                             ask_human=self.ask_human, stopped=self.stop_flag.is_set, partial=self.on_partial, wrap=wrap,
-                            expect=self.expect)
+                            expect=self.expect, resume=self.resume)
             end = runner.run()
             stop_reason, turns = end.get("stop_reason"), end.get("turns", 0)
         except Exception as e:  # noqa: BLE001 - a run that breaks must still end, and say why
@@ -147,14 +147,16 @@ class JobManager:
         db.mark_interrupted()
 
     def start_batch(self, graph: dict, *, n: int = 10, project_id: str | None = None, dry_run: bool = True,
-                    fresh: bool = False, expect: dict | None = None) -> Batch:
+                    fresh: bool = False, expect: dict | None = None, resume: dict | None = None,
+                    draws: list[int] | None = None) -> Batch:
         """n runs of a design. The same draws as last time unless fresh, so an unchanged design replays from the
         recording (no model calls) and a changed one only pays for what changed."""
         compile_plan(graph)
         n = max(1, min(20, int(n)))
         offset = db.next_draw(design_hash(graph)) - 1 if fresh else 0
-        jobs = [self.start(graph, project_id=project_id, dry_run=dry_run, use_cache=True, draw=offset + i + 1,
-                           expect=expect) for i in range(n)]
+        draws = draws or [offset + i + 1 for i in range(n)]
+        jobs = [self.start(graph, project_id=project_id, dry_run=dry_run, use_cache=True, draw=d, expect=expect,
+                           resume=resume) for d in draws]
         batch = Batch(jobs, offset)
         with self.lock:
             self.batches[batch.id] = batch
@@ -166,10 +168,11 @@ class JobManager:
         return self.batches.get(batch_id)
 
     def start(self, graph: dict, *, project_id: str | None = None, task: str | None = None, dry_run: bool = True,
-              use_cache: bool = False, draw: int | None = None, expect: dict | None = None) -> Job:
+              use_cache: bool = False, draw: int | None = None, expect: dict | None = None,
+              resume: dict | None = None) -> Job:
         compile_plan(graph)                       # raises CompileError with a plain-word reason
         design = design_hash(graph)
-        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache, expect)
+        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache, expect, resume)
         model = next((n["params"] for n in graph["nodes"] if n["type"] == "Model"), {})
         db.add_run({"id": job.id, "project_id": project_id, "design": design, "draw": job.draw,
                     "model": model.get("model"), "provider": model.get("provider"), "task": task or "",

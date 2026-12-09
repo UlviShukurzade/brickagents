@@ -54,7 +54,8 @@ class Runner:
     def __init__(self, graph: dict, *, emit: Emit, task: str | None = None, draw: int = 1, dry_run: bool = True,
                  ask_human: AskHuman | None = None, stopped: Callable[[], bool] = lambda: False,
                  partial: PartialFn | None = None, provider_for: Callable[[dict], Provider] = for_model,
-                 wrap: Callable[[Provider], Provider] = lambda p: p, expect: dict | None = None):
+                 wrap: Callable[[Provider], Provider] = lambda p: p, expect: dict | None = None,
+                 resume: dict | None = None):
         self.plan = compile_plan(graph)
         self.graph = graph
         self.nodes = self.plan["nodes"]
@@ -62,6 +63,7 @@ class Runner:
         self.ask_human = ask_human or (lambda brick, show: True)
         self.stopped, self.partial = stopped, partial
         self.provider_for, self.wrap, self.expect = provider_for, wrap, expect
+        self.resume = resume            # run again from a turn: see runtime/fork.py
         task_node = next(n for n in self.nodes.values() if n["type"] == "Task")
         self.task = task if task is not None else str(task_node["params"].get("task", ""))
         stops = [n["params"].get("max_turns", 8) for n in self.nodes.values() if n["type"] == "Stop"]
@@ -93,13 +95,25 @@ class Runner:
         t0 = time.monotonic()
         first = self.plan["start"]
         fp = self.nodes[first]["params"] if self.nodes[first]["type"] == "Model" else {}
+        forked = {"forked_from": self.resume.get("source"), "from_turn": self.resume["turn"] + 1,
+                  "edits": self.resume.get("edits", [])} if self.resume else {}
         self.emit("run_started", task="design", title="", instructions=fp.get("instructions", ""), task_text=self.task,
                   tools=list(self.tools_of(first)) if fp else [], provider=fp.get("provider", ""), model=fp.get("model", ""),
                   draw=self.draw, seed=self.draw, temperature=fp.get("temperature"), context=int(fp.get("context", 8192)),
                   max_turns=self.max_turns, dry_run=self.dry_run, recorded_at=self.started.isoformat(timespec="seconds"),
                   bricks={i: {"type": n["type"], "name": n["params"].get("name") or n["params"].get("model")}
-                          for i, n in self.nodes.items()})
+                          for i, n in self.nodes.items()}, **forked)
         current, message, answer, stop, stop_brick = first, self.task, None, "answered", None
+        if self.resume:
+            # the turns before: as they happened (with the change), no model and no tool called
+            for e in self.resume["prefix"]:
+                self.emit(e["type"], **{k: v for k, v in e.items() if k not in ("seq", "t", "type")}, replayed=True)
+            self.histories = {k: [dict(m) for m in v] for k, v in self.resume["histories"].items()}
+            self.called = list(self.resume["called"])
+            self.turn = self.resume["turn"]
+            current, message = self.resume["brick"], None
+            if current not in self.nodes or self.nodes[current]["type"] != "Model":
+                raise ValueError("The model that took that turn isn't in this design any more.")
         try:
             while current:
                 self.check()
@@ -144,11 +158,11 @@ class Runner:
                          reasons=verdict["reasons"], turns=self.turn, called=self.called, totals=self.totals,
                          seconds=round(time.monotonic() - t0, 2), brick=stop_brick)
 
-    def model_loop(self, mid: str, message: str) -> str | None:
+    def model_loop(self, mid: str, message: str | None) -> str | None:
         """One Model's turns until it answers. None if the turn limit is reached first."""
         p = self.nodes[mid]["params"]
         hist = self.histories.setdefault(mid, [])
-        if not hist or (hist[-1].get("role") == "assistant" and hist[-1].get("content") != message):
+        if message is not None and (not hist or (hist[-1].get("role") == "assistant" and hist[-1].get("content") != message)):
             hist.append({"role": "user", "content": message})
         tools = self.tools_of(mid)
         specs = [s for _, s in tools.values()]
@@ -160,7 +174,8 @@ class Runner:
                 return None
             self.turn += 1
             turn = self.turn
-            messages, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory)
+            messages, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory,
+                                                 limit=int(p.get("context", 8192)))
             self.emit("step_started", node="model", brick=mid, turn=turn)
             self.emit("sent", brick=mid, turn=turn, parts=parts, cut=cut, limit=int(p.get("context", 8192)),
                       est_tokens=sum(x["tokens"] for x in parts))

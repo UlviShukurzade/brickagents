@@ -62,12 +62,12 @@ export default function RunsPanel() {
                 return (
                   <button
                     key={s.turn}
-                    className={`turn-chip ${live ? 'now' : ''} ${selTurn === s.turn ? 'sel' : ''}`}
+                    className={`turn-chip ${live ? 'now' : ''} ${selTurn === s.turn ? 'sel' : ''} ${s.replayed ? 'replayed' : ''}`}
                     onClick={() => selectTurn(s.turn)}
                   >
                     <div className="t">
                       <span>Turn {s.turn}</span>
-                      <span>{(s.end - s.start).toFixed(1)} s</span>
+                      <span>{s.replayed ? 'as before' : `${(s.end - s.start).toFixed(1)} s`}</span>
                     </div>
                     <div className="what">{!did ? (s.pending && s.fin.text ? 'Writing…' : 'Thinking…') : did === 'answer' ? 'Answers' : `→ ${did}`}</div>
                     <Bar parts={parts} total={total} />

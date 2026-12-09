@@ -424,3 +424,10 @@ label.rc-row { cursor: pointer; }
 .cut-part { opacity: .55; text-decoration: line-through; text-decoration-color: rgba(255,255,255,.25); }
 .dot.answered { background: var(--accent); border-color: var(--accent); }
 .dot.broke { background: transparent; border: 2px dashed var(--bad); }
+
+/* M4: one turn, slowly, and running again from it */
+.tech { font-family: var(--mono); font-size: 10.5px; color: var(--faint); font-weight: 400; margin-left: 4px; }
+.forkbox { display: flex; flex-direction: column; gap: 8px; border: 1px solid rgba(139,108,255,.3); background: rgba(139,108,255,.05); border-radius: 9px; padding: 10px; }
+.forkbox .section-title { margin: 0; }
+.forkbox textarea { font-size: 12.5px; }
+.turn-chip.replayed { opacity: .55; border-style: dashed; }

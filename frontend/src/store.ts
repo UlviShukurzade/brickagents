@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { Connection, Edge, EdgeChangeset, Node, NodeChangeset } from '@xyflow/react'
 import { addEdge } from '@xyflow/react'
-import { api, type Analysis, type Availability, type Catalog, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
+import { api, type Analysis, type Availability, type Catalog, type ForkSource, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
 import type { RunEvent } from './events'
 import { at, prep, type At, type Run, type Seg } from './player'
 export type { Run }
@@ -76,6 +76,8 @@ type State = {
   setSource: (source: 'live' | 'recorded') => void
   refreshModels: () => Promise<void>
   runLive: (fresh?: boolean) => Promise<void>
+  runFork: (source: ForkSource, turn: number, edits: { index: number; text: string }[], n: number) => Promise<void>
+  checksNow: () => Project['checks'] | null
   pollLive: () => Promise<void>
   stopLive: () => Promise<void>
   answerLive: (approve: boolean) => Promise<void>
@@ -328,12 +330,35 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
+  checksNow: () => {
+    // the template's check only applies to the task it was written for
+    const s = get()
+    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
+    return s.project?.checks && s.project.checks.task === task ? s.project.checks : null
+  },
+
+  runFork: async (source, turn, edits, n) => {
+    const s = get()
+    if (!s.project) return
+    try {
+      // a changed situation makes the template's check meaningless (sunny weather makes 'beach' right), so only unchanged forks are checked
+      const checks = edits.length ? null : get().checksNow()
+      const b = await api.fork({ graph: s.graph(), project_id: s.project.id, source, turn, edits, n, dry_run: s.dryRun, checks })
+      set({
+        source: 'live',
+        live: { id: b.id, offset: b.offset, status: 'running', runs: b.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })) },
+        player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 },
+        selTurn: null,
+      })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
+
   runLive: async (fresh = false) => {
     const s = get()
     if (!s.project) return
-    // the template's check only applies to the task it was written for
-    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
-    const checks = s.project.checks && s.project.checks.task === task ? s.project.checks : null
+    const checks = get().checksNow()
     try {
       const b = await api.startBatch({ graph: s.graph(), project_id: s.project.id, n: s.runCount, dry_run: s.dryRun, fresh, checks })
       set({

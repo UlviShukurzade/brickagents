@@ -6,9 +6,19 @@ import type { LivePartial } from './api'
 import type { ModelCallFinished, PartKind, RunEvent, RunFinished, Sent, ToolCalled } from './events'
 
 export const TOOL_HOLD = 1.4 // seconds a tool step stays on screen (tools themselves answer instantly)
+
+/** What the parts are called in the trade, shown small next to the plain words. */
+export const TECH: Record<string, string> = {
+  instructions: 'system prompt',
+  tools: 'tool schemas',
+  task: 'user message',
+  user: 'user message',
+  history: 'assistant message',
+  tool_result: 'tool message',
+}
 const STEP_HOLD = 1.0 // a Router's choice or a person's answer
 
-type SegBase = { turn: number; start: number; end: number; brick: string | null; pending?: boolean }
+type SegBase = { turn: number; start: number; end: number; brick: string | null; pending?: boolean; replayed?: boolean }
 export type Seg =
   | (SegBase & { kind: 'model'; sent: Sent; fin: ModelCallFinished })
   | (SegBase & { kind: 'tool'; call: ToolCalled })
@@ -60,13 +70,13 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
       maxTurns = e.max_turns
     } else if (e.type === 'sent') sent = e
     else if (e.type === 'model_call_finished' && sent) {
-      const d = Math.max(0.8, e.latency_ms / 1000)
-      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, brick, sent, fin: e })
+      const d = e.replayed ? 0.35 : Math.max(0.8, e.latency_ms / 1000) // turns that came back as they were flash by
+      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, brick, sent, fin: e, replayed: e.replayed })
       sent = null
       t += d
     } else if (e.type === 'tool_called') {
-      const hold = live ? TOOL_HOLD / 2 : TOOL_HOLD // a live run shouldn't fall behind what is really happening
-      segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + hold, brick, call: e })
+      const hold = e.replayed ? 0.25 : live ? TOOL_HOLD / 2 : TOOL_HOLD // a live run shouldn't fall behind what is really happening
+      segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + hold, brick, call: e, replayed: e.replayed })
       t += hold
     } else if (e.type === 'routed') {
       segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target })

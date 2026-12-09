@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import type { ParamSpec } from '../api'
+import { api, type ForkSource, type ParamSpec, type TurnMessage } from '../api'
 import { EXPLAIN } from '../explain'
-import { argsText, partBg, partsScaled, type ModelSeg } from '../player'
+import { argsText, partBg, partsScaled, TECH, type ModelSeg } from '../player'
 import { defaults, fmtTok, selectFrame, useStore, type BrickNode } from '../store'
 
 function NumberInput({ value, spec, onCommit }: { value: unknown; spec: ParamSpec; onCommit: (v: number) => void }) {
@@ -169,6 +169,81 @@ function NodeInspector({ node }: { node: BrickNode }) {
   )
 }
 
+/** Change what the model was sent on this turn, then run again from here: the turns before come back as they were. */
+function ForkBox({ turn }: { turn: number }) {
+  const [open, setOpen] = useState(false)
+  const [messages, setMessages] = useState<TurnMessage[] | null>(null)
+  const [drafts, setDrafts] = useState<Record<number, string>>({})
+  const [error, setError] = useState<string | null>(null)
+  const source = useStore((s): string => {
+    const f = selectFrame(s)
+    if (!f) return ''
+    if (f.live) return s.live?.runs[s.player.run]?.id ? JSON.stringify({ run_id: s.live.runs[s.player.run].id }) : ''
+    const set = s.recordings?.[s.player.set]
+    return set && s.project?.template ? JSON.stringify({ template: s.project.template, set: set.id, draw: f.run.draw }) : ''
+  })
+  const { runFork } = useStore.getState()
+  if (!source) return null
+  const load = async () => {
+    setOpen(true)
+    setError(null)
+    try {
+      const r = await api.turn({ graph: useStore.getState().graph(), source: JSON.parse(source) as ForkSource, turn })
+      setMessages(r.messages)
+      setDrafts({})
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+  const edits = Object.entries(drafts)
+    .filter(([i, t]) => messages && t !== messages[Number(i)].text)
+    .map(([i, t]) => ({ index: Number(i), text: t }))
+  const go = (n: number) => runFork(JSON.parse(source) as ForkSource, turn, edits, n)
+  if (!open)
+    return (
+      <button className="btn small" onClick={load}>
+        Change what it was sent, then run again from here
+      </button>
+    )
+  return (
+    <div className="forkbox">
+      <div className="section-title">Change what it was sent</div>
+      <p className="small muted" style={{ margin: 0 }}>
+        Change any of these, then run again from turn {turn}. The turns before it come back as they were, without asking the model again.
+      </p>
+      {error && <div className="callout error">{error}</div>}
+      {messages?.map((m) => (
+        <label key={m.index} className="field">
+          <span className="field-label">
+            {m.label} <span className="tech">{m.role === 'user' ? 'user message' : m.role === 'assistant' ? 'assistant message' : 'tool message'}</span>
+          </span>
+          {m.calls.length > 0 && <span className="field-help">It asked for {m.calls.join(' + ')} here.</span>}
+          <textarea
+            className="plain"
+            rows={Math.min(6, Math.max(2, (drafts[m.index] ?? m.text).split('\n').length + 1))}
+            value={drafts[m.index] ?? m.text}
+            onChange={(e) => setDrafts({ ...drafts, [m.index]: e.target.value })}
+          />
+        </label>
+      ))}
+      {messages && (
+        <div className="rc-controls">
+          <button className="btn primary small" onClick={() => go(1)}>
+            ▶ Run again from here
+          </button>
+          <button className="btn small" onClick={() => go(10)} title="Ten tries from this turn: does the change make the same difference every time?">
+            10 tries from here
+          </button>
+          <button className="btn small ghost" onClick={() => setOpen(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {messages && <div className="small muted">{edits.length ? `${edits.length} change${edits.length > 1 ? 's' : ''}.` : 'Nothing changed yet: it would replay the same turn.'}</div>}
+    </div>
+  )
+}
+
 function TurnView({ turn }: { turn: number }) {
   const frame = useStore(selectFrame)
   const reached = frame?.run.segs.find((s): s is ModelSeg => s.kind === 'model' && s.turn === turn && s.start <= frame.clock)
@@ -185,6 +260,8 @@ function TurnView({ turn }: { turn: number }) {
   const results = frame.run.segs.filter((s) => s.kind === 'tool' && s.turn === turn && s.start <= frame.clock)
   const pct = (total / seg.sent.limit) * 100
   const cut = seg.sent.cut ?? []
+  const est = seg.sent.parts.reduce((a, p) => a + p.tokens, 0)
+  const estOff = f.prompt_tokens ? ((est - f.prompt_tokens) / f.prompt_tokens) * 100 : null
   return (
     <div className="inspector-inner turn-view" style={{ ['--c' as string]: '#f4834a' }}>
       <div className="insp-head">
@@ -199,8 +276,14 @@ function TurnView({ turn }: { turn: number }) {
           <span style={{ width: `${Math.max(0.6, pct)}%` }} />
         </div>
         <div className="small muted">
-          ≈{fmtTok(total)} of the {fmtTok(seg.sent.limit)} tokens it can take ({pct.toFixed(1)}%)
+          {f.prompt_tokens ? '' : '≈'}
+          {fmtTok(total)} of the {fmtTok(seg.sent.limit)} tokens it can take ({pct.toFixed(1)}%) <span className="tech">tokens: word pieces · context window</span>
         </div>
+        {estOff != null && Math.abs(estOff) > 5 && (
+          <div className="small muted">
+            Our own estimate was {Math.abs(estOff).toFixed(0)}% {estOff > 0 ? 'high' : 'low'}, so the bar uses the model's own count of {fmtTok(f.prompt_tokens)}.
+          </div>
+        )}
         <div className="cbar big">
           {parts.map((p, i) => (
             <span key={i} style={{ width: `${((p.n / total) * 100).toFixed(2)}%`, background: partBg(p.kind) }} />
@@ -213,7 +296,9 @@ function TurnView({ turn }: { turn: number }) {
             <span className="sw" style={{ background: partBg(p.kind) }} />
             <details>
               <summary>
-                <span>{p.label}</span>
+                <span>
+                  {p.label} <span className="tech">{TECH[p.kind]}</span>
+                </span>
                 <span className="n">≈{p.n}</span>
               </summary>
               <pre>{p.text}</pre>
@@ -221,6 +306,7 @@ function TurnView({ turn }: { turn: number }) {
           </div>
         ))}
       </div>
+      {!seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
       {cut.length > 0 && (
         <>
           <div className="section-title">Cut by Memory: not sent</div>

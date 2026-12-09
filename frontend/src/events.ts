@@ -1,6 +1,6 @@
 // The event log, as the backend writes it (backend/brickagents/events.py). Keep the two in step.
 
-type Base = { seq: number; t: number; brick?: string | null }
+type Base = { seq: number; t: number; brick?: string | null; replayed?: boolean; edited?: boolean }
 
 export type Part = { kind: PartKind; label: string; text: string; tokens: number }
 export type PartKind = 'instructions' | 'tools' | 'task' | 'user' | 'history' | 'tool_result'
@@ -21,6 +21,8 @@ export type RunStarted = Base & {
   context: number
   max_turns: number
   recorded_at: string
+  from_turn?: number // run again from this turn: the turns before it came back as they were
+  edits?: { index: number; text: string }[]
 }
 export type StepStarted = Base & { type: 'step_started'; node: 'model' | 'tool'; turn: number; tool?: string | null }
 export type Sent = Base & { type: 'sent'; turn: number; parts: Part[]; cut?: Part[]; limit: number; est_tokens: number }

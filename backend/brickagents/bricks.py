@@ -107,8 +107,9 @@ register(Kind(
 register(Kind(
     "Memory", "Memory", "#ee6aa7",
     "What of the history the model is sent each turn. Everything it knows comes from here and the instructions.",
-    [P("keep", "choice", "everything", "Keep", "Everything so far, or only the most recent messages.",
-       choices=["everything", "last messages"]),
+    [P("keep", "choice", "everything", "Keep",
+       "Everything so far; only the most recent messages; or as much as fits in the model's limit, cutting the oldest first.",
+       choices=["everything", "last messages", "what fits"]),
      P("last", "int", 6, "How many", "How many of the most recent messages to keep.", min=1, max=200,
        show_if={"keep": ["last messages"]})],
     [Port("out", "out", "memory", "right", "sent every turn", many=True)]))

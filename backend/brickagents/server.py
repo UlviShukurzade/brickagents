@@ -14,6 +14,7 @@ from . import __version__, db, store
 from .bricks import catalog
 from .graph import CompileError, analyze
 from .jobs import manager
+from .runtime.fork import ForkError, apply_edits, label, state_before
 from .providers import available
 from .templates import checks_for, get_template, graph_for, list_templates, recordings
 
@@ -108,6 +109,63 @@ def answer_batch(batch_id: str, body: dict = Body(...)) -> dict:
     batch = manager.batch(batch_id) or bad("No such batch.", 404)
     answered = sum(manager.answer(j.id, bool(body.get("approve"))) for j in batch.jobs)
     return {"answered": answered}
+
+
+def _source_events(source: dict) -> tuple[list[dict], int]:
+    """A run to go back into: one of yours ({run_id}) or a template's recording ({template, set, draw})."""
+    if source.get("run_id"):
+        st = manager.state(str(source["run_id"]), 0) or bad("No such run.", 404)
+        return st["events"], st["draw"]
+    for s in recordings(str(source.get("template", ""))):
+        if s["id"] == source.get("set"):
+            run = next((r for r in s["runs"] if r["draw"] == source.get("draw")), None)
+            if run:
+                return run["events"], run["draw"]
+    bad("No such recording.", 404)
+
+
+def _first_model(graph: dict) -> str:
+    return next((n["id"] for n in graph.get("nodes", []) if n.get("type") == "Model"), "model")
+
+
+def _state(body: dict) -> dict:
+    events, _ = _source_events(body.get("source") or {})
+    try:
+        return state_before(events, int(body.get("turn", 1)), _first_model(body.get("graph") or {}))
+    except ForkError as e:
+        bad(str(e))
+
+
+@app.post("/api/turn")
+def turn_history(body: dict = Body(...)) -> dict:
+    """What a model had been sent before a turn, as messages you can change: {graph, source, turn}."""
+    st = _state(body)
+    hist = st["histories"].get(st["brick"], [])
+    return {"brick": st["brick"], "messages": [
+        {"index": i, "role": m["role"], "label": label(m, i), "text": m.get("content") or "",
+         "calls": [f"{c['name']}" for c in m.get("tool_calls") or []]} for i, m in enumerate(hist)]}
+
+
+@app.post("/api/fork")
+def fork(body: dict = Body(...)) -> dict:
+    """Run again from a turn, with some of what the model was sent changed:
+    {graph, source, turn, edits: [{index, text}], n?, project_id?, dry_run?, checks?}.
+    The turns before come back as they were (no model calls); from that turn on it runs live."""
+    graph = body.get("graph") or bad("Send the design to run.")
+    try:
+        st = apply_edits(_state(body), body.get("edits") or [])
+    except ForkError as e:
+        bad(str(e))
+    _, draw = _source_events(body.get("source") or {})
+    n = max(1, min(20, int(body.get("n", 1))))
+    resume = {**st, "turn": int(body.get("turn", 1)) - 1, "source": body.get("source"), "edits": body.get("edits") or []}
+    try:
+        batch = manager.start_batch(graph, n=n, project_id=body.get("project_id"), dry_run=bool(body.get("dry_run", True)),
+                                    expect=(body.get("checks") or {}).get("expect"), resume=resume,
+                                    draws=[draw] if n == 1 else None)
+    except CompileError as e:
+        bad(f"Can't run this design yet: {e}")
+    return {"id": batch.id, "offset": batch.offset, "runs": [{"id": j.id, "draw": j.draw} for j in batch.jobs]}
 
 
 @app.get("/api/runs/{run_id}")

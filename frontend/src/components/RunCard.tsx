@@ -92,6 +92,9 @@ function LivePanel() {
   const error = events.find((e) => e.type === 'error')
   const allCached = !running && runs.length > 0 && runs.every((r) => r.events.filter((e) => e.type === 'model_call_finished').every((e) => e.type === 'model_call_finished' && e.cached))
   const someCalls = runs.some((r) => r.events.some((e) => e.type === 'model_call_finished'))
+  const start = runs[0]?.events[0]
+  const forkFrom = start?.type === 'run_started' ? start.from_turn : undefined
+  const forkEdits = start?.type === 'run_started' ? (start.edits?.length ?? 0) : 0
   const turns = frame?.live ? frame.now.turn : 0
   const maxTurns = frame?.live ? frame.run.maxTurns : 8
   const end = frame?.live ? frame.run.end : null
@@ -99,7 +102,9 @@ function LivePanel() {
   return (
     <>
       <TaskBox />
-      {checkWords === 'changed' ? (
+      {forkEdits > 0 ? (
+        <div className="rc-note">You changed what the model was sent, so nothing says right or wrong: the template's check was written for the original.</div>
+      ) : checkWords === 'changed' ? (
         <div className="rc-note">You changed the task, so nothing says right or wrong: the template's check was for its own task.</div>
       ) : checkWords ? (
         <div className="rc-note">{checkWords}</div>
@@ -161,6 +166,12 @@ function LivePanel() {
           {counts.running ? ` · ${counts.running} running` : ''}
           {counts.queued ? ` · ${counts.queued} waiting their turn` : ''}
           {counts.waiting ? ` · ${counts.waiting} waiting for you` : ''}. You're watching run {watched + 1}; click a dot under the canvas to watch another.
+        </div>
+      )}
+      {forkFrom && (
+        <div className="rc-note">
+          Run again from turn {forkFrom}
+          {forkEdits ? ` with ${forkEdits} change${forkEdits > 1 ? 's' : ''}` : ''}. The turns before it came back as they were.
         </div>
       )}
       {allCached && someCalls && (

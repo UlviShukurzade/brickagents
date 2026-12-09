@@ -38,20 +38,37 @@ def _part(m: dict, first: bool) -> dict:
     return {"kind": "tool_result", "label": f"Result of {m.get('name', 'a tool')}", "text": m["content"]}
 
 
-def keep(history: list[dict], memory: dict | None) -> tuple[list[dict], list[dict]]:
-    """Split the history into what is sent and what Memory cuts. Never starts on an orphaned tool result."""
-    if not memory or memory.get("keep") != "last messages":
+REPLY_ROOM = 1024   # tokens kept free for the model's own reply when Memory cuts to fit
+
+
+def _msg_tokens(m: dict) -> int:
+    return est_tokens(m.get("content") or "") + sum(est_tokens(json.dumps(c.get("arguments"), default=str)) + 8
+                                                   for c in m.get("tool_calls") or []) + 4
+
+
+def keep(history: list[dict], memory: dict | None, budget: int | None = None) -> tuple[list[dict], list[dict]]:
+    """Split the history into what is sent and what Memory cuts. Never starts on an orphaned tool result.
+
+    budget: how many tokens the history may take ("what fits")."""
+    mode = (memory or {}).get("keep", "everything")
+    if mode == "last messages":
+        n = max(1, int(memory.get("last") or 1))
+        kept = history[-n:]
+    elif mode == "what fits" and budget is not None:
+        kept = list(history)
+        while kept and sum(_msg_tokens(m) for m in kept) > budget:
+            kept = kept[1:]                     # the oldest go first
+    else:
         return history, []
-    n = max(1, int(memory.get("last") or 1))
-    kept = history[-n:]
     while kept and kept[0]["role"] == "tool":   # a result whose request was cut makes no sense alone
         kept = kept[1:]
     return kept, history[: len(history) - len(kept)]
 
 
-def build(instructions: str, tools: list[dict], history: list[dict], memory: dict | None):
+def build(instructions: str, tools: list[dict], history: list[dict], memory: dict | None, limit: int = 8192):
     """Returns (messages to send, parts as sent, parts that were cut)."""
-    kept, cut = keep(history, memory)
+    budget = limit - REPLY_ROOM - est_tokens(instructions) - (est_tokens(json.dumps(tools)) if tools else 0)
+    kept, cut = keep(history, memory, max(0, budget))
     messages = [{"role": "system", "content": instructions}, *kept]
     parts = [{"kind": "instructions", "label": "Instructions", "text": instructions, "tokens": est_tokens(instructions)}]
     if tools:

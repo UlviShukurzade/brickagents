@@ -64,6 +64,8 @@ export type SystemInfo = { name: string; version: string }
 export type Availability = Record<string, { ok: boolean; models: string[]; help?: string }>
 export type LivePartial = { brick: string | null; turn: number; text: string; thinking: string }
 export type RunState = { id: string; status: 'queued' | 'running' | 'waiting' | 'done'; waiting: string | null; draw: number; events: RunEvent[]; partial: LivePartial | null; now: number | null }
+export type ForkSource = { run_id: string } | { template: string; set: string; draw: number }
+export type TurnMessage = { index: number; role: 'user' | 'assistant' | 'tool'; label: string; text: string; calls: string[] }
 export type BatchState = { id: string; status: 'running' | 'waiting' | 'done'; offset: number; runs: RunState[] }
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -106,4 +108,7 @@ export const api = {
   batchState: (id: string, cursors: number[]) => req<BatchState>('GET', `/api/batches/${id}?since=${cursors.join(',')}`),
   stopBatch: (id: string) => req<{ ok: boolean }>('POST', `/api/batches/${id}/stop`),
   answerBatch: (id: string, approve: boolean) => req<{ answered: number }>('POST', `/api/batches/${id}/answer`, { approve }),
+  turn: (body: { graph: Graph; source: ForkSource; turn: number }) => req<{ brick: string; messages: TurnMessage[] }>('POST', '/api/turn', body),
+  fork: (body: { graph: Graph; project_id?: string; source: ForkSource; turn: number; edits: { index: number; text: string }[]; n: number; dry_run: boolean; checks?: Checks | null }) =>
+    req<{ id: string; offset: number; runs: { id: string; draw: number }[] }>('POST', '/api/fork', body),
 }
