@@ -10,9 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, store
+from . import __version__, db, store
 from .bricks import catalog
-from .graph import analyze
+from .graph import CompileError, analyze
+from .jobs import manager
+from .providers import available
 from .templates import get_template, graph_for, list_templates, recordings
 
 app = FastAPI(title="Brick Agents", version=__version__)
@@ -48,6 +50,49 @@ def template_recordings(tid: str) -> list[dict]:
 @app.post("/api/analyze")
 def post_analyze(graph: dict = Body(...)) -> dict:
     return analyze(graph).to_json()
+
+
+# ---------------------------------------------------------------- models and runs
+@app.get("/api/models")
+def models() -> dict:
+    """Which places to run a model are reachable right now, and the models each has."""
+    return available()
+
+
+@app.post("/api/runs")
+def start_run(body: dict = Body(...)) -> dict:
+    """Run a design live. {graph, project_id?, task?, dry_run?=true, use_cache?=false, draw?}"""
+    graph = body.get("graph") or bad("Send the design to run.")
+    try:
+        job = manager.start(graph, project_id=body.get("project_id"), task=body.get("task"),
+                            dry_run=bool(body.get("dry_run", True)), use_cache=bool(body.get("use_cache", False)),
+                            draw=body.get("draw"))
+    except CompileError as e:
+        bad(f"Can't run this design yet: {e}")
+    return {"id": job.id, "draw": job.draw}
+
+
+@app.get("/api/runs/{run_id}")
+def run_state(run_id: str, since: int = 0) -> dict:
+    return manager.state(run_id, max(0, since)) or bad("No such run.", 404)
+
+
+@app.post("/api/runs/{run_id}/stop")
+def stop_run(run_id: str) -> dict:
+    return {"ok": manager.stop(run_id)}
+
+
+@app.post("/api/runs/{run_id}/answer")
+def answer_run(run_id: str, body: dict = Body(...)) -> dict:
+    """A person's answer to a Human check: {approve: true|false}."""
+    if not manager.answer(run_id, bool(body.get("approve"))):
+        bad("This run isn't waiting for an answer.", 409)
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/runs")
+def project_runs(pid: str) -> list[dict]:
+    return db.runs(pid)
 
 
 # ---------------------------------------------------------------- projects

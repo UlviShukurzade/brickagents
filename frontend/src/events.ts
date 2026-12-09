@@ -1,6 +1,6 @@
 // The event log, as the backend writes it (backend/brickagents/events.py). Keep the two in step.
 
-type Base = { seq: number; t: number }
+type Base = { seq: number; t: number; brick?: string | null }
 
 export type Part = { kind: PartKind; label: string; text: string; tokens: number }
 export type PartKind = 'instructions' | 'tools' | 'task' | 'user' | 'history' | 'tool_result'
@@ -23,7 +23,7 @@ export type RunStarted = Base & {
   recorded_at: string
 }
 export type StepStarted = Base & { type: 'step_started'; node: 'model' | 'tool'; turn: number; tool?: string | null }
-export type Sent = Base & { type: 'sent'; turn: number; parts: Part[]; limit: number; est_tokens: number }
+export type Sent = Base & { type: 'sent'; turn: number; parts: Part[]; cut?: Part[]; limit: number; est_tokens: number }
 export type ModelCallFinished = Base & {
   type: 'model_call_finished'
   turn: number
@@ -35,6 +35,7 @@ export type ModelCallFinished = Base & {
   completion_tokens: number | null
   latency_ms: number
   finish_reason: string | null
+  cached?: boolean
 }
 export type ToolCalled = Base & {
   type: 'tool_called'
@@ -46,10 +47,13 @@ export type ToolCalled = Base & {
   valid: boolean
   dry: boolean
 }
+export type Routed = Base & { type: 'routed'; route: string; target: string }
+export type Waiting = Base & { type: 'waiting'; show: string }
+export type Human = Base & { type: 'human'; approved: boolean }
 export type ErrorEvent = Base & { type: 'error'; message: string; turn: number | null }
 export type RunFinished = Base & {
   type: 'run_finished'
-  stop_reason: 'answered' | 'turn_limit' | 'error'
+  stop_reason: 'answered' | 'turn_limit' | 'error' | 'stopped' | 'rejected'
   answer: string | null
   passed: boolean | null
   reasons: string[]
@@ -57,4 +61,4 @@ export type RunFinished = Base & {
   seconds: number
 }
 
-export type RunEvent = RunStarted | StepStarted | Sent | ModelCallFinished | ToolCalled | ErrorEvent | RunFinished
+export type RunEvent = RunStarted | StepStarted | Sent | ModelCallFinished | ToolCalled | Routed | Waiting | Human | ErrorEvent | RunFinished

@@ -60,6 +60,10 @@ export type RecordingSet = {
 
 export type SystemInfo = { name: string; version: string }
 
+export type Availability = Record<string, { ok: boolean; models: string[]; help?: string }>
+export type LivePartial = { brick: string | null; turn: number; text: string; thinking: string }
+export type RunState = { id: string; status: 'running' | 'waiting' | 'done'; waiting: string | null; draw: number; events: RunEvent[]; partial: LivePartial | null; now: number | null }
+
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
     method,
@@ -90,4 +94,9 @@ export const api = {
   createProject: (body: { template?: string; name?: string; graph?: Graph }) => req<Project>('POST', '/api/projects', body),
   saveProject: (p: Pick<Project, 'id' | 'name' | 'graph'>) => req<Project>('PUT', `/api/projects/${p.id}`, p),
   deleteProject: (id: string) => req<{ ok: boolean }>('DELETE', `/api/projects/${id}`),
+  models: () => req<Availability>('GET', '/api/models'),
+  startRun: (body: { graph: Graph; project_id?: string; dry_run: boolean }) => req<{ id: string; draw: number }>('POST', '/api/runs', body),
+  runState: (id: string, since: number) => req<RunState>('GET', `/api/runs/${id}?since=${since}`),
+  stopRun: (id: string) => req<{ ok: boolean }>('POST', `/api/runs/${id}/stop`),
+  answerRun: (id: string, approve: boolean) => req<{ ok: boolean }>('POST', `/api/runs/${id}/answer`, { approve }),
 }

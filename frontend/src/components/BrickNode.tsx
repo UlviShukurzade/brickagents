@@ -1,7 +1,7 @@
 import { memo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
-import { fmtTok, portsOf, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
-import { argsText, historyParts, partBg, partsScaled, stopWords, type ModelSeg, type ScaledPart } from '../player'
+import { fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
+import { argsText, historyParts, partBg, partsScaled, stopWords, type ModelSeg, type ScaledPart, type Seg } from '../player'
 import type { PortSpec } from '../api'
 
 const SIDE = { top: Position.Top, bottom: Position.Bottom, left: Position.Left, right: Position.Right }
@@ -25,86 +25,101 @@ export function Bar({ parts, total }: { parts: ScaledPart[]; total: number }) {
   )
 }
 
+/** The steps of the run so far that belong to this brick. */
+const mine = (f: Frame, id: string, upTo = f.clock) => f.run.segs.filter((s) => s.start <= upTo && segBrick(f, s) === id)
+const lastModelOf = (f: Frame, id: string) => [...mine(f, id)].reverse().find((s): s is ModelSeg => s.kind === 'model') ?? null
+
 /** The model brick's live picture: what it is doing now, and what it was sent. */
-function ModelLive({ f }: { f: Frame }) {
+function ModelLive({ f, id }: { f: Frame; id: string }) {
   const { now, clock } = f
-  const ms: ModelSeg | null = now.lastModel
-  if (!ms) return <div className="b-live">Waiting for the task</div>
+  const ms = lastModelOf(f, id)
+  if (!ms) return <div className="b-live">{f.live && !now.done ? 'Waiting for its turn' : 'Waiting for the task'}</div>
   const fin = ms.fin
   const live = !now.done && now.active === ms
-  const frac = live ? Math.min(1, (clock - ms.start) / (ms.end - ms.start)) : 1
-  const think = fin.thinking || ''
-  const shown = think.slice(0, Math.floor(think.length * Math.min(1, frac / 0.85)))
   const calls = fin.tool_calls ?? []
-  const textFrac = think ? (frac - 0.85) / 0.15 : frac
-  const say = fin.text ? fin.text.slice(0, Math.max(1, Math.floor(fin.text.length * Math.max(0, textFrac)))) : ''
-  const status = live
-    ? frac < 0.12
-      ? ['Reading', ' what it was sent']
-      : frac < 0.85 && think
-        ? ['Thinking', ' (to itself)']
-        : calls.length
-          ? ['Asks for', ` ${calls.map((x) => x.name).join(' + ')}`]
-          : ['Answers', '']
-    : calls.length
-      ? ['', `Asked for ${calls.map((x) => x.name).join(' + ')}`]
-      : ['', fin.text ? 'Answered' : '']
+  const think = fin.thinking || ''
+  let shown = think
+  let say = fin.text || ''
+  let status: [string, string]
+  if (ms.pending) {
+    // a live call in progress: show exactly what has streamed in so far
+    status = say ? ['Writing', ''] : think ? ['Thinking', ' (to itself)'] : ['Reading', ' what it was sent']
+  } else {
+    const frac = live && !f.live ? Math.min(1, (clock - ms.start) / (ms.end - ms.start)) : 1
+    shown = think.slice(0, Math.floor(think.length * Math.min(1, frac / 0.85)))
+    const textFrac = think ? (frac - 0.85) / 0.15 : frac
+    say = frac >= 0.85 || !think ? say.slice(0, Math.max(1, Math.floor(say.length * Math.max(0, textFrac)))) : ''
+    status = live
+      ? frac < 0.12
+        ? ['Reading', ' what it was sent']
+        : frac < 0.85 && think
+          ? ['Thinking', ' (to itself)']
+          : calls.length
+            ? ['Asks for', ` ${calls.map((x) => x.name).join(' + ')}`]
+            : ['Answers', '']
+      : calls.length
+        ? ['', `Asked for ${calls.map((x) => x.name).join(' + ')}`]
+        : ['', fin.text ? 'Answered' : '']
+  }
   const { total, parts } = partsScaled(ms)
   return (
     <>
       <div className="b-live">
         {status[0] && <span className="now">{status[0]}</span>}
         {status[1]}
+        {fin.cached && <span className="badge-cached"> · from the recording</span>}
       </div>
       <div className="b-typing">
-        {think && <div className="think">{shown.length > 240 ? '…' + shown.slice(-240) : shown}</div>}
-        {(frac >= 0.85 || !think) &&
-          (calls.length ? (
-            calls.map((c) => (
+        {shown && <div className="think">{shown.length > 240 ? '…' + shown.slice(-240) : shown}</div>}
+        {calls.length && !ms.pending
+          ? calls.map((c) => (
               <div key={c.id} className="call">
                 → {c.name}({argsText(c.arguments)})
               </div>
             ))
-          ) : say ? (
-            <div className="say">{say}</div>
-          ) : null)}
+          : say && <div className="say">{say.length > 260 ? '…' + say.slice(-260) : say}</div>}
       </div>
       <Bar parts={parts} total={total} />
       <div className="b-sub">
-        Read ≈{fmtTok(total)} of the {fmtTok(ms.sent.limit)} tokens it can take
+        Read {ms.fin.prompt_tokens ? '' : '≈'}
+        {fmtTok(total)} of the {fmtTok(ms.sent.limit)} tokens it can take
+        {ms.sent.cut?.length ? ` · ${ms.sent.cut.length} cut` : ''}
       </div>
     </>
   )
 }
 
-function ToolLive({ f, name }: { f: Frame; name: string }) {
+function ToolLive({ f, id }: { f: Frame; id: string }) {
   const { now, clock } = f
-  const used = now.past.filter((s) => s.kind === 'tool' && s.call.name === name)
-  const a = now.active
-  const cur = !now.done && a.kind === 'tool' && a.call.name === name ? a : null
-  const last = cur ?? used[used.length - 1]
-  if (!last || last.kind !== 'tool') return <div className="b-live" style={{ color: 'var(--faint)' }}>Not asked for yet</div>
+  const segs = mine(f, id).filter((s): s is Extract<Seg, { kind: 'tool' }> => s.kind === 'tool')
+  const last = segs[segs.length - 1]
+  if (!last) return <div className="b-live" style={{ color: 'var(--faint)' }}>Not asked for yet</div>
+  const current = !now.done && now.active === last
   return (
     <>
       <div className="b-args">{argsText(last.call.arguments)}</div>
-      {!(cur && clock - cur.start < 0.5) && <div className="b-result">{last.call.result}</div>}
+      {!(current && clock - last.start < 0.5 && !f.live) && (
+        <div className={`b-result ${last.call.dry ? 'dry' : ''}`}>{last.call.dry ? 'Faked (dry run): nothing was done' : last.call.result}</div>
+      )}
     </>
   )
 }
 
-function MemoryLive({ f }: { f: Frame }) {
-  const ms = f.now.lastModel
+function MemoryLive({ f, model }: { f: Frame; model: string | null }) {
+  const ms = model ? lastModelOf(f, model) : null
   if (!ms) return null
   const { parts, total } = partsScaled(ms)
   const hist = historyParts(parts)
+  const cut = ms.sent.cut?.length ?? 0
   return (
     <>
       <Bar parts={hist} total={total} />
       <div className="b-live">
         <span className="now">
-          {hist.length} message{hist.length > 1 ? 's' : ''}
+          {hist.length} message{hist.length === 1 ? '' : 's'}
         </span>{' '}
         · ≈{fmtTok(hist.reduce((x, p) => x + p.n, 0))} tokens
+        {cut > 0 && <span style={{ color: 'var(--warn)' }}> · {cut} cut</span>}
       </div>
     </>
   )
@@ -113,9 +128,7 @@ function MemoryLive({ f }: { f: Frame }) {
 function summary(kind: string, p: Record<string, unknown>): string {
   switch (kind) {
     case 'Model':
-      return `${p.provider ?? ''} · temperature ${p.temperature}`
-    case 'Memory':
-      return p.keep === 'last messages' ? `Keeps the last ${p.last} messages` : 'Keeps everything so far'
+      return `${p.provider ?? ''} · temperature ${p.temperature}${p.thinking ? ' · thinks first' : ''}`
     case 'Stop':
       return `When it answers, or after ${p.max_turns} turns`
     case 'HumanCheck':
@@ -130,39 +143,42 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
   const report = useStore((s) => s.analysis?.nodes[id])
   const frame = useStore(selectFrame)
   const tab = useStore((s) => s.tab)
-  const played = useStore((s) => s.nodes.find((n) => n.data.kind === 'Model')?.id === id)
+  const memoryOf = useStore((s) => (data.kind === 'Memory' ? (s.edges.find((e) => e.source === id && e.sourceHandle === 'out')?.target ?? null) : null))
   const p = data.params
   const ports = portsOf(spec, p)
   const f = tab === 'build' ? frame : null
   const state = report?.error ? 'error' : report?.warning ? 'warning' : ''
   const toolName = String(p.name ?? '')
 
-  // glow: what the recording is doing right now
+  // glow: what the run is doing right now
   let glow = ''
-  if (f) {
-    const { now, clock } = f
-    const a = now.active
-    if (!now.done) {
-      if (data.kind === 'Model' && played && a.kind === 'model') glow = 'playing'
-      if (data.kind === 'Tool' && a.kind === 'tool' && a.call.name === toolName) glow = 'playing'
-      if (data.kind === 'Task' && clock < 0.4) glow = 'playing'
-    } else if (data.kind === 'Stop') glow = f.run.end.passed ? 'done-good' : 'done-bad'
-  }
-
   let badge = ''
-  if (f && data.kind === 'Model' && played && f.now.turn) badge = `turn ${f.now.turn} of max ${f.run.maxTurns}`
-  if (f && data.kind === 'Tool') {
-    if (f.ten) {
-      const k = f.runs.filter((_, i) => f.ten!.states[i].past.some((s) => s.kind === 'tool' && s.call.name === toolName)).length
-      badge = `used in ${k}/${f.runs.length} runs`
-    } else {
-      const k = f.now.past.filter((s) => s.kind === 'tool' && s.call.name === toolName).length
-      if (k) badge = `used ×${k}`
+  if (f) {
+    const { now, clock, run } = f
+    const a = now.active
+    if (!now.done && a && segBrick(f, a) === id && a.kind !== 'done') glow = 'playing'
+    if (data.kind === 'Task' && clock < 0.4 && !now.done) glow = 'playing'
+    if (data.kind === 'Stop' && run.finished && now.done && segBrick(f, run.segs[run.segs.length - 1]) === id)
+      glow = run.end.stop_reason === 'answered' && run.end.passed !== false ? 'done-good' : 'done-bad'
+    if (data.kind === 'Model') {
+      const ms = lastModelOf(f, id)
+      if (ms) badge = `turn ${ms.turn} of max ${run.maxTurns}`
+    }
+    if (data.kind === 'Tool') {
+      if (f.ten) {
+        const k = f.runs.filter((_, i) => f.ten!.states[i].past.some((s) => s.kind === 'tool' && (s.brick ?? f.fallback.tools[s.call.name]) === id)).length
+        badge = `used in ${k}/${f.runs.length} runs`
+      } else {
+        const k = mine(f, id).filter((s) => s.kind === 'tool').length
+        if (k) badge = `used ×${k}`
+      }
     }
   }
 
   const sides: Record<string, PortSpec[]> = {}
   ports.forEach((x) => (sides[x.side] ||= []).push(x))
+  const routeSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'route') : undefined
+  const humanSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'waiting' || s.kind === 'human') : undefined
 
   return (
     <div
@@ -197,39 +213,70 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
           <span>{spec?.label ?? data.kind}</span>
           {badge && <span className="badge">{badge}</span>}
         </div>
-        {data.kind === 'Task' && <div className="b-sub clamp3" style={{ color: 'var(--text)', marginTop: 3 }}>{p.task ? `“${p.task}”` : 'No task yet'}</div>}
+        {data.kind === 'Task' && (
+          <div className="b-sub clamp3" style={{ color: 'var(--text)', marginTop: 3 }}>
+            {p.task ? `“${p.task}”` : 'No task yet'}
+          </div>
+        )}
         {data.kind === 'Model' && (
           <>
             <div className="b-title">{String(p.model || 'Choose a model')}</div>
-            {f && played ? <ModelLive f={f} /> : <div className="b-sub clamp2">{String(p.instructions || summary('Model', p))}</div>}
+            {f && lastModelOf(f, id) ? <ModelLive f={f} id={id} /> : <div className="b-sub clamp2">{String(p.instructions || summary('Model', p))}</div>}
           </>
         )}
         {data.kind === 'Tool' && (
           <>
             <div className="b-title mono">{toolName || 'unnamed'}</div>
             <div className="b-sub clamp2">{String(p.description || 'No description yet')}</div>
-            {f && <ToolLive f={f} name={toolName} />}
+            {f && <ToolLive f={f} id={id} />}
           </>
         )}
         {data.kind === 'Memory' && (
           <>
             <div className="b-title">{p.keep === 'last messages' ? `The last ${p.last} messages` : 'Everything so far'}</div>
             <div className="b-sub">Sent again, whole, every turn</div>
-            {f && <MemoryLive f={f} />}
+            {f && <MemoryLive f={f} model={memoryOf} />}
           </>
         )}
         {data.kind === 'Router' && (
-          <div className="b-sub">
-            {[...ports.filter((x) => x.dir === 'out').map((x) => x.label)].join(' · ')}
+          <>
+            <div className="b-sub">{ports.filter((x) => x.dir === 'out').map((x) => x.label).join(' · ')}</div>
+            {routeSeg?.kind === 'route' && (
+              <div className="b-live">
+                Went <span className="now">{routeSeg.route}</span>
+              </div>
+            )}
+          </>
+        )}
+        {(data.kind === 'HumanCheck' || data.kind === 'Stop') && (
+          <div className="b-sub" style={{ color: 'var(--text)' }}>
+            {summary(data.kind, p)}
           </div>
         )}
-        {(data.kind === 'HumanCheck' || data.kind === 'Stop') && <div className="b-sub" style={{ color: 'var(--text)' }}>{summary(data.kind, p)}</div>}
+        {data.kind === 'HumanCheck' && humanSeg && (
+          <div className="b-live">
+            {humanSeg.kind === 'waiting' ? (
+              <span className="now" style={{ color: 'var(--warn)' }}>
+                Waiting for you (see the card)
+              </span>
+            ) : humanSeg.kind === 'human' && humanSeg.approved ? (
+              <span style={{ color: 'var(--good)' }}>Approved</span>
+            ) : (
+              <span style={{ color: 'var(--bad)' }}>Said no</span>
+            )}
+          </div>
+        )}
         {data.kind === 'Stop' && f && (
           <>
-            {f.now.done && (
+            {f.run.finished && f.now.done && segBrick(f, f.run.segs[f.run.segs.length - 1]) === id && (
               <div className="b-live">
-                <span className="now">{stopWords(f.run.end).replace(/^./, (c) => c.toUpperCase())}</span> ·{' '}
-                {f.run.end.passed ? <span style={{ color: 'var(--good)' }}>right</span> : <span style={{ color: 'var(--bad)' }}>not right</span>}
+                <span className="now">{stopWords(f.run.end).replace(/^./, (c) => c.toUpperCase())}</span>
+                {f.run.end.passed != null && (
+                  <>
+                    {' · '}
+                    {f.run.end.passed ? <span style={{ color: 'var(--good)' }}>right</span> : <span style={{ color: 'var(--bad)' }}>not right</span>}
+                  </>
+                )}
               </div>
             )}
             {f.ten && (

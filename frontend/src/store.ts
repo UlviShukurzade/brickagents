@@ -1,8 +1,9 @@
 import { create } from 'zustand'
 import type { Connection, Edge, EdgeChangeset, Node, NodeChangeset } from '@xyflow/react'
 import { addEdge } from '@xyflow/react'
-import { api, type Analysis, type Catalog, type Graph, type KindSpec, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
-import { at, prep, type At, type Run } from './player'
+import { api, type Analysis, type Availability, type Catalog, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
+import type { RunEvent } from './events'
+import { at, prep, type At, type Run, type Seg } from './player'
 
 export type BrickData = { kind: string; params: Record<string, unknown> }
 export type BrickNode = Node<BrickData, 'brick'>
@@ -17,6 +18,17 @@ export type Player = {
   clock: number // seconds into the recording
   playing: boolean
   speed: number
+}
+
+/** A run going on now (or just finished), read from the backend a little at a time. */
+export type Live = {
+  id: string
+  draw: number
+  events: RunEvent[]
+  partial: LivePartial | null
+  status: 'running' | 'waiting' | 'done'
+  waiting: string | null
+  now: number
 }
 
 type State = {
@@ -35,6 +47,10 @@ type State = {
   recordings: RecordingSet[] | null
   player: Player
   selTurn: number | null
+  source: 'live' | 'recorded' // what the canvas shows: your own run, or the template's recordings
+  live: Live | null
+  models: Availability | null
+  dryRun: boolean
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
@@ -53,9 +69,16 @@ type State = {
   setProjectName: (name: string) => void
   setPlayer: (patch: Partial<Player>) => void
   selectTurn: (turn: number | null) => void
+  setSource: (source: 'live' | 'recorded') => void
+  refreshModels: () => Promise<void>
+  runLive: () => Promise<void>
+  pollLive: () => Promise<void>
+  stopLive: () => Promise<void>
+  answerLive: (approve: boolean) => Promise<void>
 }
 
 let uid = 0
+let polling = false
 let lastEdit = { id: '', t: 0 }
 const newId = (prefix: string) => `${prefix.toLowerCase()}-${Date.now().toString(36).slice(-4)}${(uid++).toString(36)}`
 
@@ -130,6 +153,10 @@ export const useStore = create<State>((set, get) => ({
   recordings: null,
   player: freshPlayer,
   selTurn: null,
+  source: 'recorded',
+  live: null,
+  models: null,
+  dryRun: true,
 
   init: async () => {
     const [system, catalog] = await Promise.all([api.system(), api.catalog()])
@@ -141,7 +168,7 @@ export const useStore = create<State>((set, get) => ({
   openProject: async (id) => {
     const project = await api.project(id)
     const { nodes, edges } = toFlow(project.graph)
-    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null })
+    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null, live: null, source: project.template ? 'recorded' : 'live' })
     try {
       localStorage.setItem('brickagents:lastProject', id)
     } catch {
@@ -279,6 +306,62 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setPlayer: (patch) => set({ player: { ...get().player, ...patch } }),
+  setSource: (source) => set({ source, selTurn: null, player: { ...get().player, clock: source === 'live' ? (get().live ? 1e9 : 0) : 0, playing: source === 'recorded', mode: source === 'live' ? '1' : get().player.mode, run: source === 'live' ? 0 : get().player.run } }),
+
+  refreshModels: async () => {
+    try {
+      set({ models: await api.models() })
+    } catch {
+      /* backend restarting */
+    }
+  },
+
+  runLive: async () => {
+    const s = get()
+    if (!s.project) return
+    try {
+      const { id, draw } = await api.startRun({ graph: s.graph(), project_id: s.project.id, dry_run: s.dryRun })
+      set({
+        source: 'live',
+        live: { id, draw, events: [], partial: null, status: 'running', waiting: null, now: 0 },
+        player: { ...get().player, clock: 0, playing: true, mode: '1', run: 0 },
+        selTurn: null,
+      })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
+
+  pollLive: async () => {
+    const l = get().live
+    if (!l || l.status === 'done' || polling) return
+    polling = true
+    try {
+      const st = await api.runState(l.id, l.events.length)
+      const cur = get().live
+      if (!cur || cur.id !== l.id || cur.events.length !== l.events.length) return
+      set({ live: { ...cur, events: st.events.length ? [...cur.events, ...st.events] : cur.events, partial: st.partial, status: st.status, waiting: st.waiting, now: st.now ?? cur.now } })
+    } catch {
+      /* try again on the next tick */
+    } finally {
+      polling = false
+    }
+  },
+
+  stopLive: async () => {
+    const l = get().live
+    if (l && l.status !== 'done') await api.stopRun(l.id).catch(() => {})
+  },
+
+  answerLive: async (approve) => {
+    const l = get().live
+    if (!l) return
+    try {
+      await api.answerRun(l.id, approve)
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
   selectTurn: (turn) => {
     set({ selTurn: turn })
     if (turn != null) set({ nodes: get().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) })
@@ -286,28 +369,67 @@ export const useStore = create<State>((set, get) => ({
 }))
 
 // ---------------------------------------------------------------- the player's view of the store
+/** Which brick a step belongs to, for recordings made before steps said so. */
+export type Fallback = { model: string | null; tools: Record<string, string>; stop: string | null }
+
 export type Frame = {
-  set: RecordingSet
+  title: string
+  live: boolean
   runs: Run[]
   run: Run
   now: At
   clock: number
   ten: { states: At[] } | null
+  fallback: Fallback
+}
+
+function fallbackOf(nodes: BrickNode[], edges: Edge[]): Fallback {
+  const task = nodes.find((n) => n.data.kind === 'Task')
+  const fed = task && edges.find((e) => e.source === task.id && e.sourceHandle === 'next')?.target
+  const model = nodes.find((n) => n.id === fed && n.data.kind === 'Model')?.id ?? nodes.find((n) => n.data.kind === 'Model')?.id ?? null
+  const tools: Record<string, string> = {}
+  nodes.filter((n) => n.data.kind === 'Tool').forEach((n) => (tools[String(n.data.params.name)] ??= n.id))
+  edges
+    .filter((e) => e.source === model && e.sourceHandle === 'tools')
+    .forEach((e) => {
+      const t = nodes.find((n) => n.id === e.target)
+      if (t) tools[String(t.data.params.name)] = t.id
+    })
+  const answer = edges.find((e) => e.source === model && e.sourceHandle === 'answer')?.target
+  const stop = nodes.find((n) => n.id === answer && n.data.kind === 'Stop')?.id ?? nodes.find((n) => n.data.kind === 'Stop')?.id ?? null
+  return { model, tools, stop }
+}
+
+/** The brick a step belongs to. */
+export function segBrick(f: Frame, seg: Seg): string | null {
+  if (seg.brick) return seg.brick
+  if (seg.kind === 'model') return f.fallback.model
+  if (seg.kind === 'tool') return f.fallback.tools[seg.call.name] ?? null
+  if (seg.kind === 'done') return f.fallback.stop
+  return null
 }
 
 let memo: { key: unknown[]; frame: Frame | null } = { key: [], frame: null }
 
-/** What the recording looks like right now (one object per moment, so components re-render only when it changes). */
+/** What the canvas shows right now: a recording, or your own run (one object per moment, so components re-render only when it changes). */
 export function selectFrame(s: State): Frame | null {
-  const key = [s.recordings, s.player.set, s.player.run, s.player.mode, s.player.clock]
+  const key = [s.source, s.live, s.recordings, s.player.set, s.player.run, s.player.mode, s.player.clock, s.nodes, s.edges]
   if (memo.key.length && key.every((k, i) => k === memo.key[i])) return memo.frame
   let frame: Frame | null = null
-  const rs = s.recordings?.[s.player.set]
-  if (rs?.runs.length) {
-    const runs = rs.runs.map((r) => prep(r.events, r.draw))
-    const run = runs[Math.min(s.player.run, runs.length - 1)]
-    const clock = s.player.clock
-    frame = { set: rs, runs, run, now: at(run, clock), clock, ten: s.player.mode === '10' ? { states: runs.map((r) => at(r, clock)) } : null }
+  const fallback = fallbackOf(s.nodes, s.edges)
+  const clock = s.player.clock
+  if (s.source === 'live') {
+    if (s.live && s.live.events.length) {
+      const run = prep(s.live.events, s.live.draw, s.live.status === 'done' ? undefined : { partial: s.live.partial, now: s.live.now })
+      frame = { title: `Your design, run ${s.live.draw}`, live: true, runs: [run], run, now: at(run, clock), clock, ten: null, fallback }
+    }
+  } else {
+    const rs = s.recordings?.[s.player.set]
+    if (rs?.runs.length) {
+      const runs = rs.runs.map((r) => prep(r.events, r.draw))
+      const run = runs[Math.min(s.player.run, runs.length - 1)]
+      frame = { title: rs.name, live: false, runs, run, now: at(run, clock), clock, ten: s.player.mode === '10' ? { states: runs.map((r) => at(r, clock)) } : null, fallback }
+    }
   }
   memo = { key, frame }
   return frame

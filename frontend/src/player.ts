@@ -2,15 +2,21 @@
 // A run becomes a list of segments on a timeline: each model turn lasts as long as it really took,
 // each tool step is held a little so you can see it, and the end is a single point.
 
+import type { LivePartial } from './api'
 import type { ModelCallFinished, PartKind, RunEvent, RunFinished, Sent, ToolCalled } from './events'
 
 export const TOOL_HOLD = 1.4 // seconds a tool step stays on screen (tools themselves answer instantly)
+const STEP_HOLD = 1.0 // a Router's choice or a person's answer
 
+type SegBase = { turn: number; start: number; end: number; brick: string | null; pending?: boolean }
 export type Seg =
-  | { kind: 'model'; turn: number; start: number; end: number; sent: Sent; fin: ModelCallFinished }
-  | { kind: 'tool'; turn: number; start: number; end: number; call: ToolCalled }
-  | { kind: 'error'; turn: number; start: number; end: number; message: string }
-  | { kind: 'done'; turn: number; start: number; end: number; fin: RunFinished }
+  | (SegBase & { kind: 'model'; sent: Sent; fin: ModelCallFinished })
+  | (SegBase & { kind: 'tool'; call: ToolCalled })
+  | (SegBase & { kind: 'route'; route: string; target: string })
+  | (SegBase & { kind: 'waiting'; show: string })
+  | (SegBase & { kind: 'human'; approved: boolean })
+  | (SegBase & { kind: 'error'; message: string })
+  | (SegBase & { kind: 'done'; fin: RunFinished })
 
 export type ModelSeg = Extract<Seg, { kind: 'model' }>
 export type Move = { label: string; n: number; t: number }
@@ -20,6 +26,7 @@ export type Run = {
   segs: Seg[]
   dur: number
   end: RunFinished
+  finished: boolean // false while a live run is still going
   moves: Move[]
   tools: string[]
   limit: number
@@ -28,17 +35,24 @@ export type Run = {
 
 const cache = new WeakMap<RunEvent[], Run>()
 
-export function prep(events: RunEvent[], draw: number): Run {
-  const hit = cache.get(events)
+/** A live run so far: the model call in progress (its words streamed in), and how long it has been going. */
+export type LiveInfo = { partial: LivePartial | null; now: number }
+
+export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
+  const hit = live ? undefined : cache.get(events)
   if (hit) return hit
   const segs: Seg[] = []
   let t = 0
   let sent: Sent | null = null
+  let waiting: Extract<RunEvent, { type: 'waiting' }> | null = null
   let end: RunFinished | null = null
   let tools: string[] = []
   let limit = 8192
   let maxTurns = 8
+  let lastT = 0
   for (const e of events) {
+    lastT = e.t
+    const brick = e.brick ?? null
     if (e.type === 'run_started') {
       tools = e.tools
       limit = e.context
@@ -46,26 +60,55 @@ export function prep(events: RunEvent[], draw: number): Run {
     } else if (e.type === 'sent') sent = e
     else if (e.type === 'model_call_finished' && sent) {
       const d = Math.max(0.8, e.latency_ms / 1000)
-      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, sent, fin: e })
+      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, brick, sent, fin: e })
+      sent = null
       t += d
     } else if (e.type === 'tool_called') {
-      segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + TOOL_HOLD, call: e })
-      t += TOOL_HOLD
+      const hold = live ? TOOL_HOLD / 2 : TOOL_HOLD // a live run shouldn't fall behind what is really happening
+      segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + hold, brick, call: e })
+      t += hold
+    } else if (e.type === 'routed') {
+      segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target })
+      t += STEP_HOLD
+    } else if (e.type === 'waiting') waiting = e
+    else if (e.type === 'human') {
+      const d = waiting ? Math.max(STEP_HOLD, e.t - waiting.t) : STEP_HOLD
+      segs.push({ kind: 'human', turn: 0, start: t, end: t + d, brick, approved: e.approved })
+      waiting = null
+      t += d
     } else if (e.type === 'error') {
-      segs.push({ kind: 'error', turn: e.turn ?? 0, start: t, end: t + 0.6, message: e.message })
+      segs.push({ kind: 'error', turn: e.turn ?? 0, start: t, end: t + 0.6, brick, message: e.message })
       t += 0.6
     } else if (e.type === 'run_finished') {
       end = e
-      segs.push({ kind: 'done', turn: e.turns, start: t, end: t + 0.01, fin: e })
+      segs.push({ kind: 'done', turn: e.turns, start: t, end: t + 0.01, brick, fin: e })
+    }
+  }
+  const finished = !!end
+  if (!end && live) {
+    // still going: what is happening right now
+    const elapsed = Math.max(0, live.now - lastT)
+    if (sent) {
+      const p = live.partial && live.partial.turn === sent.turn ? live.partial : null
+      const fin: ModelCallFinished = {
+        seq: -1, t: live.now, type: 'model_call_finished', turn: sent.turn, brick: sent.brick ?? null,
+        text: p?.text ?? '', thinking: p?.thinking ?? '', tool_calls: [], tool_call_as_text: false,
+        prompt_tokens: null, completion_tokens: null, latency_ms: Math.round(elapsed * 1000), finish_reason: null,
+      }
+      segs.push({ kind: 'model', turn: sent.turn, start: t, end: t + Math.max(0.3, elapsed), brick: sent.brick ?? null, sent, fin, pending: true })
+      t += Math.max(0.3, elapsed)
+    } else if (waiting) {
+      segs.push({ kind: 'waiting', turn: 0, start: t, end: t + Math.max(0.3, elapsed), brick: waiting.brick ?? null, show: waiting.show, pending: true })
+      t += Math.max(0.3, elapsed)
     }
   }
   if (!end) {
-    end = { seq: 0, t, type: 'run_finished', stop_reason: 'error', answer: null, passed: false, reasons: ['the recording is cut short'], turns: 0, seconds: t }
-    segs.push({ kind: 'done', turn: 0, start: t, end: t + 0.01, fin: end })
+    end = { seq: 0, t, type: 'run_finished', stop_reason: live ? 'stopped' : 'error', answer: null, passed: null, reasons: live ? [] : ['the recording is cut short'], turns: 0, seconds: t }
+    if (!live) segs.push({ kind: 'done', turn: 0, start: t, end: t + 0.01, brick: null, fin: end })
   }
-  const run: Run = { draw, segs, dur: t, end, moves: [], tools, limit, maxTurns }
+  const run: Run = { draw, segs, dur: t, end, finished: finished || !live, moves: [], tools, limit, maxTurns }
   run.moves = movesOf(run)
-  cache.set(events, run)
+  if (!live) cache.set(events, run)
   return run
 }
 
@@ -93,8 +136,9 @@ function movesOf(run: Run): Move[] {
 
 /** Where a run stands at time c. */
 export function at(run: Run, c: number) {
-  const done = c >= run.dur
-  const active = done ? run.segs[run.segs.length - 1] : (run.segs.find((s) => c >= s.start && c < s.end) ?? run.segs[0])
+  const done = run.finished && c >= run.dur
+  const last = run.segs[run.segs.length - 1]
+  const active = done ? last : (run.segs.find((s) => c >= s.start && c < s.end) ?? (c >= run.dur ? last : run.segs[0]))
   const past = run.segs.filter((s) => s.end <= c)
   const lastModel = [...run.segs].reverse().find((s): s is ModelSeg => s.kind === 'model' && s.start <= c) ?? null
   return { done, active, past, lastModel, turn: lastModel?.turn ?? 0 }
@@ -142,7 +186,15 @@ export function argsText(a: unknown): string {
 }
 
 export const stopWords = (e: RunFinished) =>
-  e.stop_reason === 'answered' ? `it answered (turn ${e.turns})` : e.stop_reason === 'turn_limit' ? 'it hit the turn limit' : 'something went wrong'
+  e.stop_reason === 'answered'
+    ? `it answered (turn ${e.turns})`
+    : e.stop_reason === 'turn_limit'
+      ? 'it hit the turn limit'
+      : e.stop_reason === 'stopped'
+        ? 'you stopped it'
+        : e.stop_reason === 'rejected'
+          ? 'a person said no'
+          : 'something went wrong'
 
 // ---------------------------------------------------------------- ten runs: the tree
 export type TreeNode = {

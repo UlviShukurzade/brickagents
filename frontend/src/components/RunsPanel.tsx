@@ -30,7 +30,7 @@ export default function RunsPanel() {
           {mode === '10'
             ? summarySentence(runs, clock, run.tools)
             : run.segs.some((s) => s.kind === 'model' && s.start <= clock)
-              ? 'One run, turn by turn. Click a turn to see exactly what the model was sent.'
+              ? `${frame.live ? 'Your run' : 'One run'}, turn by turn. Click a turn to see exactly what the model was sent.`
               : 'Each turn appears here as it happens.'}
         </span>
         {mode === '10' && (
@@ -57,7 +57,7 @@ export default function RunsPanel() {
               .map((s) => {
                 const { total, parts } = partsScaled(s)
                 const live = !now.done && now.active === s
-                const did = s.end <= clock || now.done ? moveLabel(s) : null
+                const did = s.pending ? null : s.end <= clock || now.done ? moveLabel(s) : null
                 return (
                   <button
                     key={s.turn}
@@ -68,7 +68,7 @@ export default function RunsPanel() {
                       <span>Turn {s.turn}</span>
                       <span>{(s.end - s.start).toFixed(1)} s</span>
                     </div>
-                    <div className="what">{!did ? 'Thinking…' : did === 'answer' ? 'Answers' : `→ ${did}`}</div>
+                    <div className="what">{!did ? (s.pending && s.fin.text ? 'Writing…' : 'Thinking…') : did === 'answer' ? 'Answers' : `→ ${did}`}</div>
                     <Bar parts={parts} total={total} />
                     <div className="t" style={{ marginTop: 3 }}>
                       <span>read ≈{fmtTok(total)} tokens</span>

@@ -19,6 +19,7 @@ class _Event(BaseModel):
     model_config = ConfigDict(extra="allow")    # newer fields don't break older readers
     seq: int
     t: float
+    brick: str | None = None        # the brick this step belongs to (older recordings don't say)
 
 
 class RunStarted(_Event):
@@ -57,6 +58,7 @@ class Sent(_Event):
     type: Literal["sent"]
     turn: int
     parts: list[Part]
+    cut: list[Part] = []            # history that Memory cut: the model doesn't see it
     limit: int
     est_tokens: int = 0
 
@@ -92,6 +94,22 @@ class ToolCalled(_Event):
     dry: bool = False
 
 
+class Routed(_Event):
+    type: Literal["routed"]
+    route: str
+    target: str
+
+
+class Waiting(_Event):
+    type: Literal["waiting"]
+    show: str = ""                  # what the person is asked to approve
+
+
+class Human(_Event):
+    type: Literal["human"]
+    approved: bool
+
+
 class Error(_Event):
     type: Literal["error"]
     message: str
@@ -100,7 +118,7 @@ class Error(_Event):
 
 class RunFinished(_Event):
     type: Literal["run_finished"]
-    stop_reason: str                # answered | turn_limit | error
+    stop_reason: str                # answered | turn_limit | error | stopped | rejected
     answer: str | None = None
     passed: bool | None = None
     reasons: list[str] = []
@@ -108,7 +126,8 @@ class RunFinished(_Event):
     seconds: float = 0
 
 
-Event = Annotated[Union[RunStarted, StepStarted, Sent, ModelCallFinished, ToolCalled, Error, RunFinished],
+Event = Annotated[Union[RunStarted, StepStarted, Sent, ModelCallFinished, ToolCalled, Routed, Waiting, Human, Error,
+                        RunFinished],
                   Field(discriminator="type")]
 _events = TypeAdapter(list[Event])
 

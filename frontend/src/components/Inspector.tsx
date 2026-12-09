@@ -54,6 +54,27 @@ function TextField({ value, long, mono, onCommit }: { value: unknown; long?: boo
   )
 }
 
+/** The model's name, with the models the chosen place has right now to pick from. */
+function ModelField({ value, provider, onCommit }: { value: unknown; provider: string; onCommit: (v: string) => void }) {
+  const where = useStore((s) => s.models?.[provider])
+  const list = where?.models ?? []
+  return (
+    <>
+      <TextField value={value} mono onCommit={onCommit} />
+      {list.length > 0 && (
+        <div className="presets">
+          {list.map((m) => (
+            <button key={m} className={`chip ${m === value ? 'on' : ''}`} onClick={() => onCommit(m)}>
+              {m}
+            </button>
+          ))}
+        </div>
+      )}
+      {where && !where.ok && <span className="param-help" style={{ color: 'var(--warn)' }}>{where.help}</span>}
+    </>
+  )
+}
+
 function ParamField({ node, spec }: { node: BrickNode; spec: ParamSpec }) {
   const update = useStore((s) => s.updateParams)
   const value = node.data.params[spec.name] ?? spec.default
@@ -84,7 +105,8 @@ function ParamField({ node, spec }: { node: BrickNode; spec: ParamSpec }) {
         </select>
       )
   } else if (spec.kind === 'int' || spec.kind === 'float') input = <NumberInput value={value} spec={spec} onCommit={set} />
-  else input = <TextField value={value} long={spec.kind === 'longtext'} mono={spec.name === 'name' || spec.name === 'model'} onCommit={set} />
+  else if (spec.name === 'model') input = <ModelField value={value} provider={String(node.data.params.provider ?? 'lmstudio')} onCommit={set} />
+  else input = <TextField value={value} long={spec.kind === 'longtext'} mono={spec.name === 'name'} onCommit={set} />
   return (
     <div className={`param ${spec.kind === 'bool' ? 'inline' : ''}`}>
       <span className="param-label">{spec.label}</span>
@@ -162,6 +184,7 @@ function TurnView({ turn }: { turn: number }) {
   const calls = f.tool_calls ?? []
   const results = frame.run.segs.filter((s) => s.kind === 'tool' && s.turn === turn && s.start <= frame.clock)
   const pct = (total / seg.sent.limit) * 100
+  const cut = seg.sent.cut ?? []
   return (
     <div className="inspector-inner turn-view" style={{ ['--c' as string]: '#f4834a' }}>
       <div className="insp-head">
@@ -198,6 +221,31 @@ function TurnView({ turn }: { turn: number }) {
           </div>
         ))}
       </div>
+      {cut.length > 0 && (
+        <>
+          <div className="section-title">Cut by Memory: not sent</div>
+          {cut.map((p, i) => (
+            <div className="part cut-part" key={i}>
+              <span className="sw" style={{ background: partBg(p.kind) }} />
+              <details>
+                <summary>
+                  <span>{p.label}</span>
+                  <span className="n">≈{p.tokens}</span>
+                </summary>
+                <pre>{p.text}</pre>
+              </details>
+            </div>
+          ))}
+          <p className="small muted" style={{ margin: 0 }}>
+            Memory keeps only the last messages. These were left out, so the model can't know them on this turn.
+          </p>
+        </>
+      )}
+      {seg.pending && (
+        <div className="look">
+          It's working on this turn now. {f.thinking ? 'What it is writing to itself so far is below.' : ''}
+        </div>
+      )}
       {f.thinking && (
         <>
           <div className="section-title">What it wrote to itself first</div>
@@ -207,8 +255,8 @@ function TurnView({ turn }: { turn: number }) {
           </p>
         </>
       )}
-      <div className="section-title">What it did</div>
-      {calls.length ? (
+      {!seg.pending && <div className="section-title">What it did</div>}
+      {seg.pending ? null : calls.length ? (
         calls.map((c) => (
           <div className="didbox" key={c.id}>
             → {c.name}({argsText(c.arguments)})
@@ -226,8 +274,8 @@ function TurnView({ turn }: { turn: number }) {
           </p>
         </>
       )}
-      <p className="small muted">
-        This turn took {(f.latency_ms / 1000).toFixed(1)} s. The model read {fmtTok(f.prompt_tokens)} tokens and wrote {fmtTok(f.completion_tokens)}
+      <p className="small muted" hidden={seg.pending}>
+        {f.cached ? 'This answer came from the recording, not the model. ' : ''}This turn took {(f.latency_ms / 1000).toFixed(1)} s. The model read {fmtTok(f.prompt_tokens)} tokens and wrote {fmtTok(f.completion_tokens)}
         {f.thinking ? ', most of them thinking' : ''}.
       </p>
     </div>

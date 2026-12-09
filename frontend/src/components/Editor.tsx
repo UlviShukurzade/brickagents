@@ -5,7 +5,7 @@ import Inspector from './Inspector'
 import RunCard from './RunCard'
 import RunsPanel from './RunsPanel'
 import { ReturnEdge, WireEdge, type Wire } from './Wires'
-import { maxDur, portsOf, selectFrame, useStore, type BrickNode as BrickNodeT } from '../store'
+import { maxDur, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 
 const nodeTypes = { brick: BrickNode }
 const edgeTypes = { wire: WireEdge, return: ReturnEdge }
@@ -53,7 +53,7 @@ function Palette() {
   )
 }
 
-/** Advance the recording's clock while it plays. */
+/** Advance the clock while a recording plays, or follow a live run in real time; poll a live run for new steps. */
 function usePlayback() {
   useEffect(() => {
     let last = performance.now()
@@ -63,15 +63,65 @@ function usePlayback() {
       last = now
       const s = useStore.getState()
       if (s.player.playing && s.tab === 'build') {
-        const end = maxDur(selectFrame(s), s.player.mode) + 2.5
-        const clock = Math.min(end, s.player.clock + dt * s.player.speed)
-        s.setPlayer({ clock, playing: clock < end })
+        const f = selectFrame(s)
+        if (s.source === 'live' && s.live && s.live.status !== 'done') {
+          // follow the run as it happens, but never ahead of what has happened
+          const clock = Math.min(f ? f.run.dur : 0, s.player.clock + dt)
+          if (clock !== s.player.clock) s.setPlayer({ clock })
+        } else {
+          const end = maxDur(f, s.player.mode) + 2.5
+          const speed = s.source === 'live' ? Math.max(4, s.player.speed) : s.player.speed
+          const clock = Math.min(end, s.player.clock + dt * speed)
+          s.setPlayer({ clock, playing: clock < end })
+        }
       }
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
+    const poll = setInterval(() => useStore.getState().pollLive(), 250)
+    const models = setInterval(() => useStore.getState().refreshModels(), 15000)
+    useStore.getState().refreshModels()
+    return () => {
+      cancelAnimationFrame(raf)
+      clearInterval(poll)
+      clearInterval(models)
+    }
   }, [])
+}
+
+/** The wires the run is moving along right now. */
+function flowingWires(frame: Frame | null, edges: Edge[]): Set<string> {
+  const on = new Set<string>()
+  if (!frame) return on
+  const { now, clock, run } = frame
+  const a = now.active
+  const b = a ? segBrick(frame, a) : null
+  const into = (t: string | null, handle: string) => edges.filter((e) => e.target === t && e.targetHandle === handle).forEach((e) => on.add(e.id))
+  const between = (s: string | null, t: string | null) => edges.filter((e) => e.source === s && e.target === t).forEach((e) => on.add(e.id))
+  const i = run.segs.indexOf(a)
+  const prevModel = [...run.segs.slice(0, Math.max(0, i))].reverse().find((s) => s.kind === 'model')
+  if (!now.done && a) {
+    if (a.kind === 'model' && b) {
+      into(b, 'memory')
+      if (clock - a.start < 1) {
+        const prev = run.segs[i - 1]
+        if (!prev) into(b, 'in')
+        else if (prev.kind === 'tool') {
+          const call = edges.find((e) => e.source === b && e.target === segBrick(frame, prev) && e.sourceHandle === 'tools')
+          if (call) on.add(`ret-${call.id}`)
+        } else between(segBrick(frame, prev), b)
+      }
+    }
+    if (a.kind === 'tool' && b && prevModel) between(segBrick(frame, prevModel), b)
+    if (a.kind === 'route') between(b, a.target)
+    if ((a.kind === 'waiting' || a.kind === 'human') && b) into(b, 'in')
+  } else if (now.done && clock - run.dur < 2.5) {
+    const lastModel = [...run.segs].reverse().find((s) => s.kind === 'model')
+    const m = lastModel ? segBrick(frame, lastModel) : null
+    edges.filter((e) => e.source === m && e.sourceHandle === 'answer').forEach((e) => on.add(e.id))
+    into(segBrick(frame, run.segs[run.segs.length - 1]), 'in')
+  }
+  return on
 }
 
 function Canvas() {
@@ -151,60 +201,32 @@ function Canvas() {
     [nodes, edges, kinds],
   )
 
-  // the wires as drawn: labels, the result arcs going back to the model, and what the recording is doing now
+  // the wires as drawn: labels, the result arcs going back to the model, and what the run is doing now
   const wires = useMemo(() => {
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]))
-    const played = nodes.find((n) => n.data.kind === 'Model')?.id
-    const flows = new Set<string>()
+    const flows = flowingWires(frame, edges)
     const thick: Record<string, number> = {}
-    if (frame) {
-      const { now, clock, run } = frame
-      const a = now.active
-      if (!now.done) {
-        if (a.kind === 'model') {
-          flows.add('mem')
-          if (clock - a.start < 1) {
-            if (a.turn === 1) flows.add('task')
-            else {
-              const prev = run.segs[run.segs.indexOf(a) - 1]
-              if (prev?.kind === 'tool') flows.add(`ret:${prev.call.name}`)
-            }
-          }
-        }
-        if (a.kind === 'tool') flows.add(`call:${a.call.name}`)
-      } else if (clock - run.dur < 2.5) flows.add('stop')
-      if (frame.ten)
-        frame.runs.forEach((_, i) =>
-          new Set(frame.ten!.states[i].past.filter((s) => s.kind === 'tool').map((s) => (s.kind === 'tool' ? s.call.name : ''))).forEach(
-            (n) => (thick[n] = (thick[n] ?? 0) + 1),
-          ),
-        )
-    }
+    if (frame?.ten)
+      frame.runs.forEach((_, i) =>
+        new Set(frame.ten!.states[i].past.filter((s) => s.kind === 'tool').map((s) => segBrick(frame, s))).forEach((t) => t && (thick[t] = (thick[t] ?? 0) + 1)),
+      )
     const out: Wire[] = []
     let labelledCall = false
     for (const e of edges) {
       const s = byId[e.source]
       const t = byId[e.target]
-      const name = String(t?.data.params.name ?? '')
-      const fromPlayed = e.source === played
-      let key = ''
       let label: string | undefined
       const cls: string[] = []
       if (e.sourceHandle === 'tools') {
         cls.push('tools')
-        key = fromPlayed ? `call:${name}` : ''
         if (!labelledCall) label = 'asks for a tool'
-      } else if (e.targetHandle === 'memory') {
-        cls.push('mem')
-        key = e.target === played ? 'mem' : ''
-      } else if (s?.data.kind === 'Task' && e.target === played) key = 'task'
-      else if (fromPlayed && e.sourceHandle === 'answer') {
-        key = 'stop'
-        label = 'answer'
-      }
-      if (analysis?.edges_bad.includes(e.id) || analysis?.nodes[e.target]?.error?.includes('wire')) cls.push('edge-bad')
-      if (key && flows.has(key)) cls.push('flow')
-      const style = e.sourceHandle === 'tools' && frame?.ten ? { strokeWidth: 2 + (thick[name] ?? 0) * 0.9 } : undefined
+      } else if (e.targetHandle === 'memory') cls.push('mem')
+      else if (s?.data.kind === 'Model' && e.sourceHandle === 'answer') label = 'answer'
+      else if (e.sourceHandle?.startsWith('route:') || e.sourceHandle === 'otherwise') label = e.sourceHandle.replace('route:', '')
+      else if (e.sourceHandle === 'approve' || e.sourceHandle === 'reject') label = e.sourceHandle
+      if (analysis?.edges_bad.includes(e.id)) cls.push('edge-bad')
+      if (flows.has(e.id)) cls.push('flow')
+      const style = e.sourceHandle === 'tools' && frame?.ten ? { strokeWidth: 2 + (thick[e.target] ?? 0) * 0.9 } : undefined
       out.push({ ...e, type: 'wire', className: cls.join(' '), data: { label }, style })
       if (e.sourceHandle === 'tools' && t?.data.kind === 'Tool') {
         out.push({
@@ -214,7 +236,7 @@ function Canvas() {
           target: e.source,
           targetHandle: 'ret',
           type: 'return',
-          className: `ret ${fromPlayed && flows.has(`ret:${name}`) ? 'flow' : ''}`,
+          className: `ret ${flows.has(`ret-${e.id}`) ? 'flow' : ''}`,
           selectable: false,
           deletable: false,
           focusable: false,
