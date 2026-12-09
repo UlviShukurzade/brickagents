@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { api, type ForkSource, type ParamSpec, type TurnMessage } from '../api'
 import { EXPLAIN } from '../explain'
 import { argsText, partBg, partsScaled, TECH, type ModelSeg } from '../player'
-import { defaults, fmtTok, selectFrame, useStore, type BrickNode } from '../store'
+import { defaults, fmtTok, segBrick, selectFrame, useStore, type BrickNode } from '../store'
+import WhyBox from './WhyBox'
 
 function NumberInput({ value, spec, onCommit }: { value: unknown; spec: ParamSpec; onCommit: (v: number) => void }) {
   const [draft, setDraft] = useState(String(value ?? ''))
@@ -244,6 +245,26 @@ function ForkBox({ turn }: { turn: number }) {
   )
 }
 
+/** The "change one thing" box for a turn, with what it needs from the design. */
+function WhyHere({ turn, brick, instructions }: { turn: number; brick: string | null; instructions: string }) {
+  const source = useStore((s): string => {
+    const f = selectFrame(s)
+    if (!f) return ''
+    if (f.live) return s.live?.runs[s.player.run]?.id ? JSON.stringify({ run_id: s.live.runs[s.player.run].id }) : ''
+    const set = s.recordings?.[s.player.set]
+    return set && s.project?.template ? JSON.stringify({ template: s.project.template, set: set.id, draw: f.run.draw }) : ''
+  })
+  const tools = useStore((s) => {
+    const ids = new Set(s.edges.filter((e) => e.source === brick && e.sourceHandle === 'tools').map((e) => e.target))
+    return s.nodes
+      .filter((n) => ids.has(n.id))
+      .map((n) => String(n.data.params.name))
+      .join('\n')
+  })
+  if (!source) return null
+  return <WhyBox key={`${source}-${turn}`} turn={turn} source={source} instructions={instructions} tools={tools ? tools.split('\n') : []} />
+}
+
 function TurnView({ turn }: { turn: number }) {
   const frame = useStore(selectFrame)
   const reached = frame?.run.segs.find((s): s is ModelSeg => s.kind === 'model' && s.turn === turn && s.start <= frame.clock)
@@ -307,6 +328,7 @@ function TurnView({ turn }: { turn: number }) {
         ))}
       </div>
       {!seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
+      {!seg.pending && (frame.run.finished || !frame.live) && <WhyHere turn={turn} brick={segBrick(frame, seg)} instructions={seg.sent.parts.find((x) => x.kind === 'instructions')?.text ?? ''} />}
       {cut.length > 0 && (
         <>
           <div className="section-title">Cut by Memory: not sent</div>

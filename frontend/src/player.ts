@@ -246,14 +246,14 @@ export function treeOf(runs: Run[], c: number): TreeNode {
       ch.ns.push(m.n)
       node = ch
     }
-    if (c >= r.dur) (node.ends ||= []).push(i)
+    if (r.finished && c >= r.dur) (node.ends ||= []).push(i)
   })
   return root
 }
 
 /** One or two plain sentences about ten runs so far. */
 export function summarySentence(runs: Run[], c: number, toolNames: string[]): string {
-  const fin = runs.filter((r) => c >= r.dur)
+  const fin = runs.filter((r) => r.finished && c >= r.dur) // a live run still going hasn't finished, whatever the clock
   const n = runs.length
   if (!fin.length) {
     const started = runs.filter((r) => r.moves.some((m) => m.t <= c)).length

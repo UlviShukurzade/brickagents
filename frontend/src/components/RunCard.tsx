@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { argsText, stopWords } from '../player'
-import { maxDur, selectFrame, useStore } from '../store'
+import { designDiff, fromFlow, maxDur, selectFrame, useStore } from '../store'
 import { Spinner } from './ui'
 
 /** The floating card on the canvas: run your design live, or play the template's recordings. */
@@ -160,6 +160,7 @@ function LivePanel() {
         )}
       </div>
       {blocked && !running && <div className="rc-note rc-block">{blocked}</div>}
+      {!blocked && <RaceBlock running={running} />}
       {live && runs.length > 1 && (
         <div className="rc-note">
           {counts.done} of {runs.length} finished
@@ -246,6 +247,50 @@ function LivePanel() {
         <div className="rc-note">Runs your design on this model, live, {runCount === 1 ? 'once' : `${runCount} times`}. Each try can go a different way.</div>
       )}
     </>
+  )
+}
+
+/** Pin the design as A, change something, and race the two on the same tries. */
+function RaceBlock({ running }: { running: boolean }) {
+  const pinned = useStore((s) => s.pinned)
+  const nodes = useStore((s) => s.nodes)
+  const edges = useStore((s) => s.edges)
+  const kinds = useStore((s) => s.kinds)
+  const racing = useStore((s) => !!s.raceA)
+  const runCount = useStore((s) => s.runCount)
+  const { pinA, unpin, runRace } = useStore.getState()
+  const diff = useMemo(() => (pinned ? designDiff(pinned.graph, fromFlow(nodes, edges), kinds) : []), [pinned, nodes, edges, kinds])
+  if (!pinned)
+    return (
+      <div className="rc-race">
+        <button className="btn small ghost" onClick={pinA} disabled={running} title="Keep this design as A, change something, then race the two on the same tries">
+          Pin this design as A
+        </button>
+      </div>
+    )
+  return (
+    <div className="rc-race">
+      <span className="label">
+        A is pinned.{' '}
+        {diff.length ? `Since then (this is B):` : 'Nothing has changed since. Change something, then race A against it.'}
+      </span>
+      {diff.length > 0 && (
+        <ul className="rc-diff">
+          {diff.slice(0, 4).map((d) => (
+            <li key={d}>{d}</li>
+          ))}
+          {diff.length > 4 && <li>and {diff.length - 4} more</li>}
+        </ul>
+      )}
+      <div className="rc-controls">
+        <button className="btn small" onClick={runRace} disabled={running || !diff.length} title={`A and B, ${runCount} tries each, on the same draws`}>
+          {racing ? 'Race again' : 'Race A against B'}
+        </button>
+        <button className="btn small ghost" onClick={unpin} disabled={running}>
+          Unpin
+        </button>
+      </div>
+    </div>
   )
 }
 

@@ -55,6 +55,8 @@ type State = {
   models: Availability | null
   dryRun: boolean
   runCount: number // how many tries each press of Run starts
+  pinned: { graph: Graph; at: number } | null // design A, to race against what you change
+  raceA: Live | null // A's runs in a race (B's are `live`)
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
@@ -78,6 +80,9 @@ type State = {
   runLive: (fresh?: boolean) => Promise<void>
   runFork: (source: ForkSource, turn: number, edits: { index: number; text: string }[], n: number) => Promise<void>
   checksNow: () => Project['checks'] | null
+  pinA: () => void
+  unpin: () => void
+  runRace: () => Promise<void>
   pollLive: () => Promise<void>
   stopLive: () => Promise<void>
   answerLive: (approve: boolean) => Promise<void>
@@ -164,6 +169,8 @@ export const useStore = create<State>((set, get) => ({
   models: null,
   dryRun: true,
   runCount: 10,
+  pinned: null,
+  raceA: null,
 
   init: async () => {
     const [system, catalog] = await Promise.all([api.system(), api.catalog()])
@@ -175,7 +182,7 @@ export const useStore = create<State>((set, get) => ({
   openProject: async (id) => {
     const project = await api.project(id)
     const { nodes, edges } = toFlow(project.graph)
-    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null, live: null, source: project.template ? 'recorded' : 'live' })
+    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null, live: null, raceA: null, pinned: null, source: project.template ? 'recorded' : 'live' })
     try {
       localStorage.setItem('brickagents:lastProject', id)
     } catch {
@@ -346,6 +353,7 @@ export const useStore = create<State>((set, get) => ({
       const b = await api.fork({ graph: s.graph(), project_id: s.project.id, source, turn, edits, n, dry_run: s.dryRun, checks })
       set({
         source: 'live',
+        raceA: null,
         live: { id: b.id, offset: b.offset, status: 'running', runs: b.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })) },
         player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 },
         selTurn: null,
@@ -363,6 +371,7 @@ export const useStore = create<State>((set, get) => ({
       const b = await api.startBatch({ graph: s.graph(), project_id: s.project.id, n: s.runCount, dry_run: s.dryRun, fresh, checks })
       set({
         source: 'live',
+        raceA: null,
         live: {
           id: b.id,
           offset: b.offset,
@@ -378,28 +387,51 @@ export const useStore = create<State>((set, get) => ({
   },
 
   pollLive: async () => {
-    const l = get().live
-    if (!l || l.status === 'done' || polling) return
+    if (polling) return
     polling = true
     try {
-      const st = await api.batchState(l.id, l.runs.map((r) => r.events.length))
-      const cur = get().live
-      if (!cur || cur.id !== l.id || cur.runs.some((r, i) => r.events.length !== l.runs[i].events.length)) return
-      set({
-        live: {
-          ...cur,
-          status: st.status,
-          runs: cur.runs.map((r, i) => {
-            const u = st.runs[i]
-            if (!u) return r
-            return { ...r, events: u.events.length ? [...r.events, ...u.events] : r.events, partial: u.partial, status: u.status, waiting: u.waiting, now: u.now ?? r.now }
-          }),
-        },
-      })
+      for (const key of ['live', 'raceA'] as const) {
+        const l = get()[key]
+        if (!l || l.status === 'done') continue
+        const st = await api.batchState(l.id, l.runs.map((r) => r.events.length))
+        const cur = get()[key]
+        if (!cur || cur.id !== l.id || cur.runs.some((r, i) => r.events.length !== l.runs[i].events.length)) continue
+        set({
+          [key]: {
+            ...cur,
+            status: st.status,
+            runs: cur.runs.map((r, i) => {
+              const u = st.runs[i]
+              if (!u) return r
+              return { ...r, events: u.events.length ? [...r.events, ...u.events] : r.events, partial: u.partial, status: u.status, waiting: u.waiting, now: u.now ?? r.now }
+            }),
+          },
+        } as Partial<State>)
+      }
     } catch {
       /* try again on the next tick */
     } finally {
       polling = false
+    }
+  },
+
+  pinA: () => set({ pinned: { graph: get().graph(), at: Date.now() } }),
+  unpin: () => set({ pinned: null, raceA: null }),
+
+  runRace: async () => {
+    const s = get()
+    if (!s.project || !s.pinned) return
+    const checks = s.project.checks
+    const taskOf = (g: Graph) => String(g.nodes.find((n) => n.type === 'Task')?.params.task ?? '')
+    const checkFor = (g: Graph) => (checks && checks.task === taskOf(g) ? checks : null)
+    const start = (graph: Graph) => api.startBatch({ graph, project_id: s.project!.id, n: s.runCount, dry_run: s.dryRun, fresh: false, checks: checkFor(graph) })
+    try {
+      // the same draws for both: where A and B are asked the same thing, they get the same answer
+      const [a, b] = await Promise.all([start(s.pinned.graph), start(s.graph())])
+      const liveOf = (x: typeof a): Live => ({ id: x.id, offset: x.offset, status: 'running', runs: x.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })) })
+      set({ source: 'live', raceA: liveOf(a), live: liveOf(b), player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 }, selTurn: null })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
     }
   },
 
@@ -499,5 +531,32 @@ export const maxDur = (f: Frame | null, mode: '1' | '10') => (!f ? 0 : mode === 
 /** A run's dot: right, wrong, or (with no check) answered or not. */
 export const dotClass = (r: Run, done: boolean) =>
   !done ? '' : r.end.passed === true ? 'good' : r.end.passed === false ? 'bad' : r.end.stop_reason === 'answered' ? 'answered' : r.end.stop_reason === 'error' ? 'broke' : 'bad'
+
+/** What changed between two designs, in plain words. */
+export function designDiff(a: Graph, b: Graph, kinds: Record<string, KindSpec>): string[] {
+  const out: string[] = []
+  const label = (n: Graph['nodes'][number]) =>
+    n.type === 'Tool' ? `the ${n.params.name} tool` : n.type === 'Model' ? `the Model (${n.params.model})` : `the ${kinds[n.type]?.label ?? n.type}`
+  const A = new Map(a.nodes.map((n) => [n.id, n]))
+  const B = new Map(b.nodes.map((n) => [n.id, n]))
+  b.nodes.filter((n) => !A.has(n.id)).forEach((n) => out.push(`added ${label(n)}`))
+  a.nodes.filter((n) => !B.has(n.id)).forEach((n) => out.push(`removed ${label(n)}`))
+  const long = new Set(['instructions', 'description', 'task', 'inputs', 'reply', 'routes'])
+  for (const n of b.nodes) {
+    const o = A.get(n.id)
+    if (!o) continue
+    const keys = new Set([...Object.keys(o.params), ...Object.keys(n.params)])
+    for (const k of keys) {
+      if (JSON.stringify(o.params[k]) === JSON.stringify(n.params[k])) continue
+      const what = kinds[n.type]?.params.find((x) => x.name === k)?.label.toLowerCase() ?? k
+      out.push(long.has(k) ? `${label(n)}: ${what} changed` : `${label(n)}: ${what} ${String(o.params[k])} → ${String(n.params[k])}`)
+    }
+  }
+  const wires = (g: Graph) => new Set(g.edges.map((e) => `${e.source}|${e.sourceHandle}|${e.target}|${e.targetHandle}`))
+  const wa = wires(a)
+  const wb = wires(b)
+  if (wa.size !== wb.size || [...wa].some((w) => !wb.has(w))) out.push('the wiring changed')
+  return out
+}
 
 export const fmtTok = (n: number | null | undefined) => (n == null ? '–' : n.toLocaleString('en-US'))

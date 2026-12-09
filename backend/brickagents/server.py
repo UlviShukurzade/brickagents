@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__, db, store
 from .bricks import catalog
 from .graph import CompileError, analyze
+from .experiments import experiments, sentences
 from .jobs import manager
 from .runtime.fork import ForkError, apply_edits, label, state_before
 from .providers import available
@@ -166,6 +167,53 @@ def fork(body: dict = Body(...)) -> dict:
     except CompileError as e:
         bad(f"Can't run this design yet: {e}")
     return {"id": batch.id, "offset": batch.offset, "runs": [{"id": j.id, "draw": j.draw} for j in batch.jobs]}
+
+
+@app.post("/api/why")
+def why(body: dict = Body(...)) -> dict:
+    """Switch one thing off on one turn and ask that turn again, n times with and n times without:
+    {graph, source, turn, change: {kind: sentence|tool_description|tool|message, index?|tool?|text?}, n?, ask?}."""
+    graph = body.get("graph") or bad("Send the design.")
+    events, _ = _source_events(body.get("source") or {})
+    try:
+        exp = experiments.start_why(graph, events, int(body.get("turn", 1)), body.get("change") or {},
+                                    n=max(2, min(30, int(body.get("n", 10)))), first_model=_first_model(graph),
+                                    ask=bool(body.get("ask", True)))
+    except (ForkError, CompileError) as e:
+        bad(str(e))
+    return {"id": exp.id}
+
+
+@app.post("/api/why/sweep")
+def why_sweep(body: dict = Body(...)) -> dict:
+    """Try the turn without each sentence of the instructions in turn: {graph, source, turn, n?}."""
+    graph = body.get("graph") or bad("Send the design.")
+    events, _ = _source_events(body.get("source") or {})
+    try:
+        exp = experiments.start_sweep(graph, events, int(body.get("turn", 1)), n=max(2, min(20, int(body.get("n", 5)))),
+                                      first_model=_first_model(graph))
+    except (ForkError, CompileError) as e:
+        bad(str(e))
+    return {"id": exp.id}
+
+
+@app.get("/api/experiments/{eid}")
+def experiment(eid: str) -> dict:
+    exp = experiments.get(eid) or bad("No such experiment.", 404)
+    return exp.state()
+
+
+@app.post("/api/experiments/{eid}/stop")
+def stop_experiment(eid: str) -> dict:
+    exp = experiments.get(eid) or bad("No such experiment.", 404)
+    exp.stop.set()
+    return {"ok": True}
+
+
+@app.post("/api/sentences")
+def split_sentences(body: dict = Body(...)) -> dict:
+    """How the instructions split into sentences (what the sweep and 'switch off' work with)."""
+    return {"sentences": sentences(str(body.get("text", "")))}
 
 
 @app.get("/api/runs/{run_id}")

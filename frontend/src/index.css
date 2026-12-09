@@ -431,3 +431,41 @@ label.rc-row { cursor: pointer; }
 .forkbox .section-title { margin: 0; }
 .forkbox textarea { font-size: 12.5px; }
 .turn-chip.replayed { opacity: .55; border-style: dashed; }
+
+/* M5: change one thing */
+.whybox { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--border-2); border-radius: 9px; padding: 10px; }
+.whybox .section-title { margin: 0; }
+.why-group { display: flex; flex-direction: column; gap: 4px; }
+.why-group > .btn { align-self: flex-start; margin-top: 2px; }
+.why-item { text-align: left; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 5px 8px; font-size: 12.5px; color: var(--text); cursor: pointer; line-height: 1.4; }
+.why-item:hover { border-color: var(--accent); }
+.why-off { font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--accent-2); margin-right: 4px; }
+.why-tool { display: flex; align-items: center; gap: 6px; font-size: 12.5px; flex-wrap: wrap; }
+.why-result { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+.why-row { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.why-dots { display: flex; gap: 3px; }
+.why-dot { width: 11px; height: 11px; border-radius: 3px; background: var(--panel-3); border: 1px solid var(--border-2); }
+.why-dot.same { background: var(--accent); border-color: var(--accent); }
+.why-verdict { font-weight: 600; font-size: 13px; }
+.why-verdict.clear { color: var(--good); }
+.why-verdict.maybe { color: var(--warn); }
+.why-verdict.none { color: var(--muted); }
+.why-says { font-size: 12.5px; font-style: italic; color: #c9cfdc; background: var(--panel-2); border-radius: 7px; padding: 7px 9px; }
+.why-says .k { display: block; font-style: normal; font-size: 10.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--faint); margin-bottom: 2px; }
+.sweep-row { display: grid; grid-template-columns: 60px 1fr; gap: 8px; align-items: center; }
+.sweep-bar { height: 8px; border-radius: 4px; background: var(--panel-3); overflow: hidden; }
+.sweep-bar span { display: block; height: 100%; background: var(--accent); }
+.why-tag { font-size: 10.5px; font-weight: 600; }
+.why-tag.clear { color: var(--good); }
+.why-tag.maybe { color: var(--warn); }
+
+/* M5: race two designs */
+.rc-race { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid var(--border); padding-top: 8px; }
+.rc-race .btn.ghost { align-self: flex-start; }
+.rc-diff { margin: 0; padding-left: 16px; font-size: 11.5px; color: var(--muted); }
+.race-cols { flex: 1; display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
+.race-col { overflow: auto; padding: 8px 14px; border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.race-col:last-child { border-right: none; }
+.race-name { font-size: 11px; font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+.race-name.a { color: var(--muted); }
+.race-name.b { color: var(--accent-2); }

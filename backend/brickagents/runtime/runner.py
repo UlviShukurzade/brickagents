@@ -229,3 +229,49 @@ def run_to_list(graph: dict, **kw) -> list[dict]:
 
     Runner(graph, emit=emit, **kw).run()
     return events
+
+
+def move_of(calls: list[dict], text: str, tool_names: list[str]) -> str:
+    """The model's choice on a turn, as the tree names it."""
+    if calls:
+        return " + ".join(c["name"] for c in calls)
+    return "wrote the call as text" if looks_like_text_tool_call(text, tool_names) else "answer"
+
+
+def next_move(graph: dict, state: dict, *, draw: int, provider_for: Callable[[dict], Provider] = for_model,
+              wrap: Callable[[Provider], Provider] = lambda p: p) -> dict:
+    """One model call at the turn `state` stops before, and nothing else: no tool runs, no loop.
+
+    Asks exactly what the runner would ask (same messages, tools and settings), so ten of these
+    with ten draws show how the model chooses on that turn, and nothing after it adds noise."""
+    plan = compile_plan(graph)
+    nodes = plan["nodes"]
+    mid = state["brick"]
+    if mid not in nodes or nodes[mid]["type"] != "Model":
+        raise ValueError("The model that took that turn isn't in this design any more.")
+    p = nodes[mid]["params"]
+    specs = [spec_for(nodes[t]["params"]) for t in nodes[mid]["tools"]]
+    memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
+    limit = int(p.get("context", 8192))
+    messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
+                                   limit=limit)
+    r = wrap(provider_for(p)).chat(messages, specs, temperature=p.get("temperature"), seed=draw, context=limit)
+    return {"draw": draw, "move": move_of(r.tool_calls, r.text, [s["name"] for s in specs]), "text": r.text,
+            "thinking": r.thinking, "calls": r.tool_calls, "cached": r.cached}
+
+
+def ask_why(graph: dict, state: dict, *, provider_for: Callable[[dict], Provider] = for_model) -> str:
+    """What the model says it will do on that turn, and why: a claim, not the cause."""
+    plan = compile_plan(graph)
+    nodes = plan["nodes"]
+    mid = state["brick"]
+    p = nodes[mid]["params"]
+    specs = [spec_for(nodes[t]["params"]) for t in nodes[mid]["tools"]]
+    memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
+    messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
+                                   limit=int(p.get("context", 8192)))
+    question = ("Before you do anything: in one or two sentences, what will you do next, and why? "
+                + (f"Your tools are: {context.tool_summary(specs)}" if specs else "You have no tools."))
+    r = provider_for(p).chat(messages + [{"role": "user", "content": question}], [], temperature=0, seed=1,
+                             context=int(p.get("context", 8192)))
+    return (r.text or r.thinking).strip()

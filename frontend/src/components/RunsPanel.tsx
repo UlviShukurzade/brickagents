@@ -1,5 +1,6 @@
-import { dotClass, selectFrame, useStore, fmtTok, type Frame } from '../store'
-import { moveLabel, partsScaled, summarySentence, treeOf, type ModelSeg, type TreeNode } from '../player'
+import { useMemo } from 'react'
+import { designDiff, dotClass, fromFlow, selectFrame, useStore, fmtTok, type Live } from '../store'
+import { moveLabel, partsScaled, prep, summarySentence, treeOf, type ModelSeg, type Run, type TreeNode } from '../player'
 import { Bar } from './BrickNode'
 
 /** Under the canvas: the run turn by turn, or ten runs as a tree that splits where they differ. */
@@ -8,6 +9,7 @@ export default function RunsPanel() {
   const mode = useStore((s) => s.player.mode)
   const runIdx = useStore((s) => s.player.run)
   const selTurn = useStore((s) => s.selTurn)
+  const raceA = useStore((s) => s.raceA)
   const { setPlayer, selectTurn } = useStore.getState()
 
   if (!frame)
@@ -22,6 +24,7 @@ export default function RunsPanel() {
     )
 
   const { run, runs, clock, now } = frame
+  if (frame.live && raceA) return <RaceView a={raceA} b={runs} cur={runIdx} onPick={(i) => setPlayer({ run: i, clock: runs[i].dur, playing: true })} />
   // watch another run: jump to where it has got to, and follow it if it's still going
   const pick = (i: number) => setPlayer({ run: i, clock: runs[i].dur, playing: true })
   return (
@@ -50,7 +53,7 @@ export default function RunsPanel() {
       </div>
       <div className="runs-body">
         {mode === '10' ? (
-          <Tree frame={frame} onPick={pick} />
+          <Tree runs={runs} clock={frame.treeClock} cur={runIdx} onPick={pick} />
         ) : (
           <div className="strip">
             {run.segs
@@ -84,10 +87,45 @@ export default function RunsPanel() {
   )
 }
 
-function Tree({ frame, onPick }: { frame: Frame; onPick: (i: number) => void }) {
-  const { runs, treeClock } = frame
-  const cur = useStore((s) => s.player.run)
-  const root = treeOf(runs, treeClock)
+/** A against B: the same tries of two designs, side by side, with what differs between them. */
+function RaceView({ a, b, cur, onPick }: { a: Live; b: Run[]; cur: number; onPick: (i: number) => void }) {
+  const pinned = useStore((s) => s.pinned)
+  const nodes = useStore((s) => s.nodes)
+  const edges = useStore((s) => s.edges)
+  const kinds = useStore((s) => s.kinds)
+  const runsA = a.runs.map((r) => prep(r.events, r.draw, r.status === 'done' ? undefined : { partial: r.partial, now: r.now }))
+  const diff = useMemo(() => (pinned ? designDiff(pinned.graph, fromFlow(nodes, edges), kinds) : []), [pinned, nodes, edges, kinds])
+  const tools = b[0]?.tools ?? []
+  const score = (runs: Run[]) => {
+    const fin = runs.filter((r) => r.finished)
+    const right = fin.filter((r) => r.end.passed === true).length
+    return fin.some((r) => r.end.passed != null) ? `${right} of ${runs.length} right` : `${fin.filter((r) => r.end.stop_reason === 'answered').length} of ${runs.length} answered`
+  }
+  return (
+    <section className="runs-panel">
+      <div className="runs-head">
+        <span className="summary">
+          <b>Race:</b> A {score(runsA)}, B {score(b)}. <span className="muted">B is A with {diff.length ? diff.join('; ') : 'no changes'}.</span>
+        </span>
+      </div>
+      <div className="race-cols">
+        <div className="race-col">
+          <div className="race-name a">A, pinned</div>
+          <div className="small muted">{summarySentence(runsA, Infinity, tools)}</div>
+          <Tree runs={runsA} clock={Infinity} cur={-1} onPick={() => {}} />
+        </div>
+        <div className="race-col">
+          <div className="race-name b">B, what's on the canvas</div>
+          <div className="small muted">{summarySentence(b, Infinity, tools)}</div>
+          <Tree runs={b} clock={Infinity} cur={cur} onPick={onPick} />
+        </div>
+      </div>
+    </section>
+  )
+}
+
+function Tree({ runs, clock, cur, onPick }: { runs: Run[]; clock: number; cur: number; onPick: (i: number) => void }) {
+  const root = treeOf(runs, clock)
   let leaf = 0
   const lay = (n: TreeNode) => {
     if (!n.children.length) {
