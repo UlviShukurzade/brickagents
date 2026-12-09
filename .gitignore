@@ -1,0 +1,18 @@
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Brick Agents data: projects and runs
+/data/
+
+# M0 working files
+/recordings/
+demo/watch-it-think.html
+
+.DS_Store

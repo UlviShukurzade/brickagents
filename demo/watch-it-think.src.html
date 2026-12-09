@@ -1,0 +1,651 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brick Agents · Watch it think (demo page)</title>
+<style>
+:root {
+  --bg: #0e1015; --panel: #14171e; --panel-2: #1a1e27; --panel-3: #222733;
+  --border: #262c38; --border-2: #333a49; --text: #e7e9ef; --muted: #8a92a6; --faint: #5d6578;
+  --accent: #8b6cff; --accent-2: #a58bff; --good: #45c486; --warn: #f2b33d; --bad: #ff5f5f; --info: #5b8def;
+  --k-task: #94a3b8; --k-model: #f4834a; --k-tool: #2fbfd0; --k-memory: #ee6aa7; --k-stop: #5d6578;
+  --radius: 10px; --mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 14px/1.45 Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; }
+button { font: inherit; color: inherit; }
+.app { display: grid; height: 100vh; grid-template-rows: 52px minmax(0, 1fr) 214px; grid-template-columns: minmax(0, 1fr) 330px;
+  grid-template-areas: "top top" "stage insp" "runs insp"; }
+
+/* top bar */
+.topbar { grid-area: top; min-width: 0; overflow: hidden; display: flex; align-items: center; gap: 14px; padding: 0 16px;
+  border-bottom: 1px solid var(--border); background: var(--panel); }
+.logo { display: flex; align-items: center; gap: 9px; font-weight: 650; letter-spacing: .1px; }
+.tag { font-size: 12px; color: var(--muted); border: 1px solid var(--border-2); border-radius: 99px; padding: 2px 9px; }
+.spacer { flex: 1; }
+.segmented { display: inline-flex; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 2px; }
+.segmented button { border: 0; background: transparent; padding: 4px 11px; border-radius: 6px; cursor: pointer; color: var(--muted); font-size: 13px; }
+.segmented button.on { background: var(--panel-3); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-2); }
+.segmented button:hover:not(.on) { color: var(--text); }
+.label { font-size: 12px; color: var(--faint); margin-right: 4px; }
+
+/* stage */
+.stage { grid-area: stage; position: relative; overflow: hidden;
+  background-color: var(--bg); background-image: radial-gradient(#262c38 1px, transparent 1px); background-size: 18px 18px; }
+.board { position: absolute; left: 0; top: 0; width: 840px; height: 500px; transform-origin: 0 0; }
+.wires { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.wire { fill: none; stroke: var(--border-2); stroke-width: 2; transition: stroke-width .3s; }
+.wire.ret { stroke-dasharray: 2 5; }
+.wire.mem { stroke: #ee6aa733; stroke-dasharray: 1 5; }
+.wire.flow { stroke: var(--accent); stroke-dasharray: 7 7; animation: flow .6s linear infinite; }
+.wire.mem.flow { stroke: var(--k-memory); }
+@keyframes flow { to { stroke-dashoffset: -14; } }
+.wire-label { font-size: 11px; fill: var(--faint); paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
+.wire-label.on { fill: var(--accent-2); }
+
+.brick { position: absolute; width: 210px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius); overflow: hidden; cursor: pointer; transition: box-shadow .25s, border-color .25s, opacity .3s; }
+.brick::before { content: ""; display: block; height: 4px; background: var(--c); }
+.brick:hover { border-color: var(--border-2); }
+.brick.sel { box-shadow: 0 0 0 2px color-mix(in srgb, var(--c) 70%, transparent); }
+.brick.active { border-color: var(--accent); box-shadow: 0 0 0 3px #8b6cff40, 0 0 28px #8b6cff38; }
+.brick.done-good { border-color: var(--good); box-shadow: 0 0 0 3px #45c48633; }
+.brick.done-bad { border-color: var(--bad); box-shadow: 0 0 0 3px #ff5f5f33; }
+.brick .body { padding: 8px 11px 10px; }
+.kind { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--c); font-weight: 650; display: flex; justify-content: space-between; }
+.kind .badge { color: var(--muted); letter-spacing: 0; text-transform: none; font-weight: 500; }
+.title { font-weight: 600; margin-top: 1px; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+.sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.live { margin-top: 7px; font-size: 12px; color: var(--muted); min-height: 16px; }
+.live .now { color: var(--text); }
+.typing { margin-top: 6px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px;
+  height: 74px; overflow: hidden; font-size: 12px; line-height: 1.4; display: flex; flex-direction: column; justify-content: flex-end; }
+.typing .think { color: var(--faint); font-style: italic; }
+.typing .say { color: var(--text); }
+.typing .call { font-family: var(--mono); font-size: 12px; color: var(--accent-2); }
+.result { margin-top: 6px; font-family: var(--mono); font-size: 11px; color: var(--muted); background: var(--panel-2);
+  border-radius: 6px; padding: 5px 7px; max-height: 46px; overflow: hidden; white-space: pre-wrap; }
+.clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--panel-3); margin-top: 6px; }
+.bar span { display: block; height: 100%; }
+.dots { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 7px; }
+.dot { width: 11px; height: 11px; border-radius: 50%; background: var(--panel-3); border: 1px solid var(--border-2); }
+.dot.good { background: var(--good); border-color: var(--good); }
+.dot.bad { background: var(--bad); border-color: var(--bad); }
+
+/* floating run card */
+.runcard { position: absolute; left: 14px; top: 14px; width: 250px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 11px 12px; z-index: 5; box-shadow: 0 8px 24px #0006; }
+.runcard h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+.controls { display: flex; gap: 6px; align-items: center; }
+.btn { border: 1px solid var(--border-2); background: var(--panel-2); border-radius: 7px; padding: 5px 10px; cursor: pointer; }
+.btn:hover { border-color: var(--faint); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; min-width: 74px; }
+.btn.primary:hover { background: var(--accent-2); }
+.row { display: flex; align-items: center; justify-content: space-between; margin-top: 9px; }
+.why { margin-top: 10px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 8px; min-height: 36px; }
+.why b { color: var(--text); font-weight: 600; }
+.clock { font-family: var(--mono); font-size: 12px; color: var(--faint); }
+.note { position: absolute; right: 14px; bottom: 10px; font-size: 12px; color: var(--faint); max-width: 420px; text-align: right; }
+
+/* runs panel */
+.runs { grid-area: runs; min-width: 0; border-top: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
+.runs-head { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--border); }
+.runs-head .summary { font-size: 13px; color: var(--text); flex: 1; }
+.runs-body { flex: 1; overflow: auto; padding: 10px 14px; min-height: 0; }
+.strip { display: flex; gap: 8px; align-items: stretch; }
+.chip { width: 168px; flex: none; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; cursor: pointer; }
+.chip:hover { border-color: var(--border-2); }
+.chip.cur { border-color: var(--accent); }
+.chip.sel { box-shadow: 0 0 0 2px #8b6cff66; }
+.chip .t { font-size: 11px; color: var(--faint); display: flex; justify-content: space-between; }
+.chip .what { font-size: 12.5px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.empty { color: var(--faint); font-size: 13px; padding: 6px 2px; }
+.runpick { display: flex; gap: 5px; align-items: center; }
+.runpick .dot { width: 15px; height: 15px; cursor: pointer; font-size: 9px; color: #0e1015; display: grid; place-items: center; }
+.runpick .dot.cur { outline: 2px solid var(--accent); outline-offset: 1px; }
+svg.tree text { font-size: 12px; fill: var(--text); }
+svg.tree .count { fill: var(--muted); font-size: 11px; }
+svg.tree .edge { fill: none; stroke: var(--k-tool); stroke-opacity: .55; stroke-linecap: round; }
+svg.tree .edge.answer { stroke: var(--k-model); }
+svg.tree .edge.cur { stroke: var(--accent); stroke-opacity: 1; }
+svg.tree .node { cursor: pointer; }
+
+/* inspector */
+.insp { grid-area: insp; border-left: 1px solid var(--border); background: var(--panel); overflow: auto; padding: 14px 16px 30px; }
+.insp h2 { font-size: 15px; margin: 0 0 2px; }
+.insp .k { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; font-weight: 650; color: var(--c, var(--muted)); }
+.insp p { color: #c6cbd8; margin: 8px 0; }
+.insp h4 { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--faint); margin: 16px 0 6px; font-weight: 650; }
+.insp .callout { background: var(--panel-2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 7px; padding: 8px 10px; color: #c6cbd8; font-size: 13px; }
+.part { display: flex; gap: 8px; align-items: baseline; font-size: 13px; padding: 3px 0; }
+.part .sw { width: 10px; height: 10px; border-radius: 2px; flex: none; transform: translateY(1px); }
+.part details { flex: 1; min-width: 0; }
+.part summary { cursor: pointer; list-style: none; display: flex; justify-content: space-between; gap: 6px; }
+.part summary::-webkit-details-marker { display: none; }
+.part summary .n { color: var(--faint); font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+.part pre { white-space: pre-wrap; font-family: var(--mono); font-size: 11.5px; color: var(--muted); background: var(--panel-2); padding: 6px 8px; border-radius: 6px; margin: 5px 0 3px; max-height: 180px; overflow: auto; }
+.thinkbox { font-style: italic; color: var(--muted); background: var(--panel-2); border-radius: 7px; padding: 8px 10px; font-size: 13px; white-space: pre-wrap; max-height: 220px; overflow: auto; }
+.didbox { font-family: var(--mono); font-size: 12.5px; background: var(--panel-2); border-radius: 7px; padding: 8px 10px; color: var(--accent-2); white-space: pre-wrap; }
+.didbox.answer { font-family: inherit; color: var(--text); font-size: 13px; }
+.small { font-size: 12px; color: var(--faint); }
+.limitbar { position: relative; height: 6px; border-radius: 3px; background: var(--panel-3); margin: 6px 0 2px; overflow: hidden; }
+.limitbar span { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="logo">
+      <svg width="22" height="18" viewBox="0 0 22 18"><rect x="0" y="10" width="10" height="7" rx="2" fill="#f4834a"/><rect x="12" y="10" width="10" height="7" rx="2" fill="#2fbfd0"/><rect x="6" y="1" width="10" height="7" rx="2" fill="#8b6cff"/></svg>
+      Brick Agents
+    </div>
+    <span class="tag">Demo page, not the app yet</span>
+    <div class="spacer"></div>
+    <span class="label">Task</span><div class="segmented" id="taskSeg"></div>
+    <span class="label" id="modelLabel">Model</span><div class="segmented" id="modelSeg"></div>
+  </header>
+
+  <section class="stage" id="stage">
+    <div class="board" id="board">
+      <svg class="wires" id="wires" width="840" height="500"></svg>
+    </div>
+    <div class="runcard">
+      <h3><span id="runTitle">One run</span><span class="clock" id="clock">0.0 s</span></h3>
+      <div class="controls">
+        <button class="btn primary" id="play">▶ Play</button>
+        <button class="btn" id="step" title="Jump to the next step">Next step</button>
+        <button class="btn" id="restart" title="Start again">↺</button>
+      </div>
+      <div class="row"><span class="label">Speed</span><div class="segmented" id="speedSeg"></div></div>
+      <div class="row"><span class="label">Run it</span><div class="segmented" id="modeSeg"></div></div>
+      <div class="why" id="why"></div>
+    </div>
+    <div class="note" id="note"></div>
+  </section>
+
+  <section class="runs">
+    <div class="runs-head">
+      <span class="summary" id="summary"></span>
+      <div class="runpick" id="runpick"></div>
+    </div>
+    <div class="runs-body" id="runsBody"></div>
+  </section>
+
+  <aside class="insp" id="insp"></aside>
+</div>
+
+<script>
+const DATA = /*DATA*/null;
+
+const KIND = { task: '#94a3b8', model: '#f4834a', tool: '#2fbfd0', memory: '#ee6aa7', stop: '#5d6578' };
+const PART = {
+  instructions: { color: '#f4834a', label: 'Instructions' },
+  tools: { color: '#2fbfd0', label: 'Tool descriptions' },
+  task: { color: '#94a3b8', label: 'Task' },
+  user: { color: '#94a3b8', label: 'You' },
+  history: { color: '#ee6aa7', label: 'Its earlier replies' },
+  tool_result: { color: '#2fbfd0', label: 'Tool results', hatch: true },
+};
+const partBg = k => PART[k].hatch
+  ? `repeating-linear-gradient(135deg, ${PART[k].color} 0 3px, ${PART[k].color}88 3px 6px)` : PART[k].color;
+
+const EXPLAIN = {
+  task: { k: 'Task', title: 'What you ask', what: 'The job you give the agent. It goes to the model as the first message, right after the instructions.',
+    look: 'Every run starts from exactly these words. Ten runs of the same words can still go different ways.' },
+  model: { k: 'Model', title: 'The language model', what: 'Each turn it reads everything it is sent (the instructions, the tool descriptions, the task and everything that has happened so far) and decides one thing: ask for a tool, or answer.',
+    why: 'It remembers nothing between turns. The program sends it the whole story again, every turn. That is all it knows.',
+    look: 'Watch it go round: think, ask for a tool, read the result, think again. That circle is the whole agent.' },
+  memory: { k: 'Memory', title: 'Everything so far', what: 'Not a thinking part. It is the list of messages that grows each turn: the task, the model\'s own earlier replies and every tool result.',
+    why: 'All of it is sent to the model again on every turn. If it grows past the model\'s limit, old parts have to be cut, and then the model really has forgotten them.',
+    look: 'Click a turn below to see exactly what was sent, piece by piece.' },
+  tool: { k: 'Tool', title: '', what: 'A function the model can ask for. The model never runs it. It writes a request, the program runs the tool and sends the result back as a new message.',
+    why: 'The model only knows a tool by its name and its description. Change the description and you change when it gets used.',
+    look: 'The dashed line coming back is the result going into Memory, so the model reads it next turn.' },
+  stop: { k: 'Stop', title: 'Where the loop ends', what: 'The loop stops when the model answers instead of asking for a tool, or when it hits the turn limit (8 here).',
+    why: 'Without a limit, an agent that keeps asking for tools would keep going, and every turn costs time and money.',
+    look: 'Green means the answer was right, red means it was not.' },
+};
+
+const S = { model: null, task: null, mode: '1', run: 0, clock: 0, playing: false, speed: 4, sel: { kind: 'brick', id: 'model' }, inspKey: '' };
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmtTok = n => n == null ? '–' : n.toLocaleString('en-US');
+
+// ---------------------------------------------------------------- timelines
+function argsText(a) {
+  if (a == null) return '';
+  if (typeof a === 'string') { try { a = JSON.parse(a); } catch { return a; } }
+  return Object.entries(a).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
+}
+function prep(run) {
+  if (run.segs) return run;
+  const segs = []; let t = 0, sent = null;
+  for (const e of run.events) {
+    if (e.type === 'sent') sent = e;
+    else if (e.type === 'model_call_finished') {
+      const d = Math.max(0.8, e.latency_ms / 1000);
+      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, sent, fin: e }); t += d;
+    } else if (e.type === 'tool_called') {
+      segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + 1.4, call: e }); t += 1.4;
+    } else if (e.type === 'error') {
+      segs.push({ kind: 'error', start: t, end: t + 0.6, err: e }); t += 0.6;
+    } else if (e.type === 'run_finished') {
+      segs.push({ kind: 'done', start: t, end: t + 0.01, fin: e });
+    }
+  }
+  run.segs = segs; run.dur = t;
+  run.end = segs[segs.length - 1].fin;
+  run.moves = movesOf(run);
+  return run;
+}
+function moveLabel(seg) {
+  const calls = seg.fin.tool_calls || [];
+  if (calls.length) return calls.map(c => c.name).join(' + ');
+  return seg.fin.tool_call_as_text ? 'wrote the call as text' : 'answer';
+}
+function movesOf(run) {
+  const out = [];
+  for (const s of run.segs) {
+    if (s.kind === 'model') {
+      const label = moveLabel(s), prev = out[out.length - 1];
+      if (prev && prev.label === label && label !== 'answer') { prev.n++; prev.t = s.end; }
+      else out.push({ label, n: 1, t: s.end });
+    }
+    if (s.kind === 'error') out.push({ label: 'error', n: 1, t: s.end });
+  }
+  return out;
+}
+const runs = () => DATA.runs[S.model][S.task].map(prep);
+const cur = () => runs()[S.run];
+const maxDur = () => S.mode === '10' ? Math.max(...runs().map(r => r.dur)) : cur().dur;
+
+function at(run, c) {
+  const done = c >= run.dur;
+  const active = done ? run.segs[run.segs.length - 1] : run.segs.find(s => c >= s.start && c < s.end) || run.segs[0];
+  const past = run.segs.filter(s => s.end <= c);
+  const lastModel = [...run.segs].filter(s => s.kind === 'model' && s.start <= c).pop();
+  return { done, active, past, lastModel, turn: lastModel ? lastModel.turn : 0 };
+}
+
+// ---------------------------------------------------------------- the board
+const POS = { task: [280, 8, 210], model: [250, 145, 270], memory: [6, 170, 196], stop: [280, 405, 210] };
+function toolPos(i, n) { const top = n === 1 ? 175 : 52 + i * 196; return [632, top, 202]; }
+
+function buildBoard() {
+  const board = $('board');
+  board.querySelectorAll('.brick').forEach(b => b.remove());
+  const task = DATA.tasks[S.task];
+  const add = (id, kind, [x, y, w], html) => {
+    const d = document.createElement('div');
+    d.className = 'brick'; d.id = 'b-' + id; d.dataset.id = id;
+    d.style.cssText = `left:${x}px;top:${y}px;width:${w}px;--c:${KIND[kind]}`;
+    d.innerHTML = `<div class="body">${html}</div>`;
+    d.onclick = () => select({ kind: 'brick', id });
+    board.appendChild(d);
+  };
+  add('task', 'task', POS.task, `<div class="kind">Task</div><div class="sub" style="color:var(--text);margin-top:3px">“${esc(task.task)}”</div>`);
+  add('model', 'model', POS.model, `<div class="kind">Model <span class="badge" id="m-turn"></span></div>
+    <div class="title">${esc(DATA.models.find(m => m.id === S.model).label)}</div>
+    <div class="live" id="m-status"></div><div class="typing" id="m-typing"></div>
+    <div class="bar" id="m-bar"></div><div class="sub" id="m-tok"></div>`);
+  add('memory', 'memory', POS.memory, `<div class="kind">Memory</div><div class="title">Everything so far</div>
+    <div class="sub">Sent again, whole, every turn</div><div class="bar" id="mem-bar"></div><div class="live" id="mem-live"></div>`);
+  task.tools.forEach((t, i) => add('tool-' + t.name, 'tool', toolPos(i, task.tools.length),
+    `<div class="kind">Tool <span class="badge" id="t-badge-${t.name}"></span></div><div class="title mono">${esc(t.name)}</div>
+     <div class="sub clamp2">${esc(t.description)}</div><div class="live" id="t-live-${t.name}"></div>`));
+  add('stop', 'stop', POS.stop, `<div class="kind">Stop</div><div class="sub" style="color:var(--text)">When it answers, or after 8 turns</div>
+    <div class="live" id="s-live"></div><div class="dots" id="s-dots"></div>`);
+  requestAnimationFrame(drawWires);
+}
+
+function box(id) { const el = $('b-' + id); return { x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight }; }
+function drawWires() {
+  const task = DATA.tasks[S.task], svg = $('wires');
+  const t = box('task'), m = box('model'), mem = box('memory'), s = box('stop');
+  let h = '';
+  const path = (id, d, cls = '') => h += `<path class="wire ${cls}" id="w-${id}" d="${d}"/>`;
+  const label = (id, x, y, text, anchor = 'middle') => h += `<text class="wire-label" id="l-${id}" x="${x}" y="${y}" text-anchor="${anchor}">${text}</text>`;
+  path('task', `M${t.x + t.w / 2},${t.y + t.h} L${m.x + m.w / 2},${m.y}`);
+  path('mem', `M${mem.x + mem.w},${mem.y + mem.h / 2} C${mem.x + mem.w + 40},${mem.y + mem.h / 2} ${m.x - 40},${m.y + m.h / 2} ${m.x},${m.y + m.h / 2}`, 'mem');
+  path('stop', `M${m.x + m.w / 2},${m.y + m.h} L${s.x + s.w / 2},${s.y}`);
+  label('stop', m.x + m.w / 2 + 8, (m.y + m.h + s.y) / 2 + 4, 'answer', 'start');
+  task.tools.forEach(tl => {
+    const b = box('tool-' + tl.name);
+    const y1 = m.y + m.h * 0.3, y2 = b.y + b.h * 0.35;
+    path('call-' + tl.name, `M${m.x + m.w},${y1} C${m.x + m.w + 45},${y1} ${b.x - 45},${y2} ${b.x},${y2}`);
+    const r1 = b.y + b.h * 0.78, r2 = m.y + m.h * 0.78;
+    path('ret-' + tl.name, `M${b.x},${r1} C${b.x - 60},${r1 + 30} ${m.x + m.w + 60},${r2 + 30} ${m.x + m.w},${r2}`, 'ret');
+  });
+  const b0 = box('tool-' + task.tools[0].name);
+  label('call', (m.x + m.w + b0.x) / 2, m.y + m.h * 0.3 - 12, 'asks for a tool');
+  label('ret', (m.x + m.w + b0.x) / 2, m.y + m.h * 0.78 + 30, 'result goes back');
+  svg.innerHTML = h;
+}
+
+function fit() {
+  const st = $('stage'), sc = Math.min((st.clientWidth - 20) / 840, (st.clientHeight - 10) / 500, 1.3);
+  const left = Math.max(276, (st.clientWidth - 840 * sc) / 2);
+  const s2 = Math.min(sc, (st.clientWidth - left - 12) / 840);
+  $('board').style.transform = `translate(${left}px, ${Math.max(6, (st.clientHeight - 500 * s2) / 2)}px) scale(${s2})`;
+}
+
+// ---------------------------------------------------------------- rendering
+function partsScaled(seg) {
+  const parts = seg.sent.parts, est = parts.reduce((a, p) => a + p.tokens, 0) || 1;
+  const total = seg.fin.prompt_tokens || est, k = total / est;
+  return { total, parts: parts.map(p => ({ ...p, n: Math.max(1, Math.round(p.tokens * k)) })) };
+}
+function barHtml(parts, total) {
+  return parts.map(p => `<span style="width:${(p.n / total * 100).toFixed(2)}%;background:${partBg(p.kind)}"></span>`).join('');
+}
+function setClass(el, cls, on) { if (el) el.classList.toggle(cls, !!on); }
+
+function render() {
+  const run = cur(), all = runs(), st = at(run, S.clock), a = st.active, task = DATA.tasks[S.task];
+  const c = S.clock;
+  $('clock').textContent = `${Math.min(c, maxDur()).toFixed(1)} s`;
+  $('play').textContent = S.playing ? '❚❚ Pause' : (c >= maxDur() ? '▶ Again' : '▶ Play');
+  $('runTitle').textContent = S.mode === '10' ? `Run ${S.run + 1} of ${all.length}` : 'One run';
+
+  // bricks: active glow
+  document.querySelectorAll('.brick').forEach(b => {
+    b.classList.remove('active', 'done-good', 'done-bad');
+    b.classList.toggle('sel', S.sel.kind === 'brick' && S.sel.id === b.dataset.id);
+  });
+  const glow = id => setClass($('b-' + id), 'active', true);
+  if (!st.done) {
+    if (a.kind === 'model') glow('model');
+    if (a.kind === 'tool') glow('tool-' + a.call.name);
+    if (c < 0.4) glow('task');
+  } else setClass($('b-stop'), run.end.passed ? 'done-good' : 'done-bad', true);
+
+  // model brick
+  $('m-turn').textContent = st.turn ? `turn ${st.turn} of max 8` : '';
+  const typing = $('m-typing'), status = $('m-status');
+  const ms = st.lastModel;
+  if (!ms) { status.innerHTML = 'Waiting'; typing.innerHTML = ''; }
+  else {
+    const f = ms.fin, live = !st.done && a === ms, frac = live ? Math.min(1, (c - ms.start) / (ms.end - ms.start)) : 1;
+    const think = f.thinking || '', shown = think.slice(0, Math.floor(think.length * Math.min(1, frac / 0.85)));
+    const calls = f.tool_calls || [];
+    let html = '';
+    if (think) html += `<div class="think">${esc(shown.length > 260 ? '…' + shown.slice(-260) : shown)}</div>`;
+    if (frac >= 0.85 || !think) {
+      if (calls.length) html += calls.map(cl => `<div class="call">→ ${esc(cl.name)}(${esc(argsText(cl.arguments))})</div>`).join('');
+      else if (f.text) {
+        const say = f.text.slice(0, Math.max(1, Math.floor(f.text.length * (think ? (frac - 0.85) / 0.15 : frac))));
+        html += `<div class="say">${esc(say)}</div>`;
+      }
+    }
+    typing.innerHTML = html;
+    status.innerHTML = live
+      ? (frac < 0.12 ? `<span class="now">Reading</span> what it was sent` : frac < 0.85 && think ? `<span class="now">Thinking</span> (to itself)` : calls.length ? `<span class="now">Asks for</span> ${esc(calls.map(x => x.name).join(' + '))}` : `<span class="now">Answers</span>`)
+      : calls.length ? `Asked for ${esc(calls.map(x => x.name).join(' + '))}` : f.text ? 'Answered' : '';
+    const { total, parts } = partsScaled(ms);
+    $('m-bar').innerHTML = barHtml(parts, total);
+    $('m-tok').textContent = `Read ≈${fmtTok(total)} of ${fmtTok(ms.sent.limit)} tokens it can take`;
+    const { parts: p2, total: t2 } = partsScaled(ms);
+    $('mem-bar').innerHTML = barHtml(p2.filter(p => !['instructions', 'tools'].includes(p.kind)), t2);
+    const msgs = p2.filter(p => !['instructions', 'tools'].includes(p.kind)).length;
+    $('mem-live').innerHTML = `<span class="now">${msgs} message${msgs > 1 ? 's' : ''}</span> · ≈${fmtTok(p2.filter(p => !['instructions', 'tools'].includes(p.kind)).reduce((x, p) => x + p.n, 0))} tokens`;
+  }
+
+  // tools
+  task.tools.forEach(tl => {
+    const used = st.past.filter(s => s.kind === 'tool' && s.call.name === tl.name);
+    const now = !st.done && a.kind === 'tool' && a.call.name === tl.name ? a : null;
+    const last = now || used[used.length - 1];
+    $('t-live-' + tl.name).innerHTML = last
+      ? `<div class="mono" style="color:var(--accent-2)">${esc(argsText(last.call.arguments))}</div>` +
+        (now && c - now.start < 0.5 ? '' : `<div class="result">${esc(last.call.result)}</div>`)
+      : '<span style="color:var(--faint)">Not asked for yet</span>';
+    $('t-badge-' + tl.name).textContent = used.length + (now ? 1 : 0) ? `used ×${used.length + (now ? 1 : 0)}` : '';
+  });
+
+  // stop
+  if (st.done) {
+    const e = run.end, why = e.stop_reason === 'answered' ? `It answered (turn ${e.turns})` : e.stop_reason === 'turn_limit' ? 'It hit the limit of 8 turns' : 'Something went wrong';
+    $('s-live').innerHTML = `<span class="now">${why}</span> · ${e.passed ? '<span style="color:var(--good)">right</span>' : '<span style="color:var(--bad)">not right</span>'}`;
+  } else $('s-live').innerHTML = '';
+
+  // wires
+  document.querySelectorAll('.wire').forEach(w => w.classList.remove('flow'));
+  document.querySelectorAll('.wire-label').forEach(w => w.classList.remove('on'));
+  const flow = id => { setClass($('w-' + id), 'flow', true); };
+  const lab = id => setClass($('l-' + id), 'on', true);
+  if (!st.done) {
+    if (a.kind === 'model') {
+      flow('mem'); lab('mem');
+      if (c - a.start < 1.0) {
+        if (a.turn === 1) flow('task');
+        else { const prev = run.segs[run.segs.indexOf(a) - 1]; if (prev && prev.kind === 'tool') { flow('ret-' + prev.call.name); lab('ret'); } }
+      }
+    }
+    if (a.kind === 'tool') { flow('call-' + a.call.name); lab('call'); }
+  } else if (c - run.dur < 2.5) { flow('stop'); lab('stop'); }
+
+  // ten runs: counters and thickness
+  if (S.mode === '10') {
+    const states = all.map(r => at(r, c));
+    task.tools.forEach(tl => {
+      const k = all.filter((r, i) => states[i].past.some(s => s.kind === 'tool' && s.call.name === tl.name)).length;
+      $('t-badge-' + tl.name).textContent = `used in ${k}/${all.length} runs`;
+      const w = $('w-call-' + tl.name); if (w) w.style.strokeWidth = 2 + k * 0.9;
+    });
+    const fin = all.filter(r => c >= r.dur);
+    $('s-dots').innerHTML = all.map(r => `<span class="dot ${c >= r.dur ? (r.end.passed ? 'good' : 'bad') : ''}"></span>`).join('');
+    const answered = fin.length;
+    $('b-stop').querySelector('.live').innerHTML += answered < all.length ? `<div class="sub">${answered} of ${all.length} finished</div>` : '';
+  } else {
+    $('s-dots').innerHTML = '';
+    task.tools.forEach(tl => { const w = $('w-call-' + tl.name); if (w) w.style.strokeWidth = ''; });
+  }
+
+  // why it stopped (run card)
+  const e = run.end;
+  $('why').innerHTML = st.done
+    ? `<b>${e.stop_reason === 'answered' ? 'Stopped because it answered' : e.stop_reason === 'turn_limit' ? 'Stopped at the turn limit' : 'Stopped on an error'}</b> after ${e.turns} turn${e.turns > 1 ? 's' : ''} and ${run.dur.toFixed(1)} s of model time. ` +
+      (e.passed ? '<span style="color:var(--good)">The answer is right.</span>' : `<span style="color:var(--bad)">Not right:</span> ${esc(e.reasons.join('; '))}.`)
+    : st.turn ? `Turn ${st.turn}. Each turn the model reads everything again, then decides.` : 'Press play to watch the loop.';
+
+  renderRuns(st);
+  renderInspector(st);
+}
+
+// ---------------------------------------------------------------- runs panel
+function renderRuns(st) {
+  const all = runs(), c = S.clock, run = cur();
+  $('runpick').innerHTML = S.mode === '10' ? '<span class="label">Show run</span>' + all.map((r, i) =>
+    `<span class="dot ${c >= r.dur ? (r.end.passed ? 'good' : 'bad') : ''} ${i === S.run ? 'cur' : ''}" data-i="${i}" title="Run ${i + 1}"></span>`).join('') : '';
+  $('runpick').querySelectorAll('[data-i]').forEach(d => d.onclick = () => { S.run = +d.dataset.i; S.inspKey = ''; render(); });
+
+  if (S.mode === '1') {
+    const segs = run.segs.filter(s => s.kind === 'model' && s.start <= c);
+    $('summary').innerHTML = segs.length ? `One run, turn by turn. Click a turn to see exactly what the model was sent.` : 'One run of the task. Each turn appears here as it happens.';
+    $('runsBody').innerHTML = segs.length ? `<div class="strip">${segs.map(s => {
+      const { total, parts } = partsScaled(s), live = !st.done && st.active === s;
+      const did = s.end <= c || st.done ? moveLabel(s) : '…';
+      return `<div class="chip ${live ? 'cur' : ''} ${S.sel.kind === 'turn' && S.sel.turn === s.turn ? 'sel' : ''}" data-turn="${s.turn}">
+        <div class="t"><span>Turn ${s.turn}</span><span>${(s.end - s.start).toFixed(1)} s</span></div>
+        <div class="what">${did === 'answer' ? 'Answers' : did === '…' ? 'Thinking…' : '→ ' + esc(did)}</div>
+        <div class="bar">${barHtml(parts, total)}</div><div class="t" style="margin-top:3px"><span>read ≈${fmtTok(total)} tokens</span></div></div>`;
+    }).join('')}</div>` : '<div class="empty">Nothing yet.</div>';
+    $('runsBody').querySelectorAll('[data-turn]').forEach(ch => ch.onclick = () => select({ kind: 'turn', turn: +ch.dataset.turn }));
+    return;
+  }
+  // ten runs: the tree
+  $('summary').innerHTML = summarySentence(all, c);
+  $('runsBody').innerHTML = treeSvg(all, c);
+  $('runsBody').querySelectorAll('[data-run]').forEach(n => n.onclick = () => { S.run = +n.dataset.run; S.inspKey = ''; render(); });
+}
+
+function treeOf(all, c) {
+  const root = { label: 'start', children: [], runs: [], depth: 0 };
+  all.forEach((r, i) => {
+    let node = root; node.runs.push(i);
+    r.moves.filter(m => m.t <= c).forEach(m => {
+      let ch = node.children.find(x => x.label === m.label);
+      if (!ch) { ch = { label: m.label, children: [], runs: [], ns: [], depth: node.depth + 1, parent: node }; node.children.push(ch); }
+      ch.runs.push(i); ch.ns.push(m.n); node = ch;
+    });
+    if (c >= r.dur) { (node.ends ||= []).push(i); }
+  });
+  return root;
+}
+function treeSvg(all, c) {
+  const root = treeOf(all, c), rows = [];
+  let leafY = 0;
+  const lay = n => {
+    if (!n.children.length) { n.y = leafY++; return; }
+    n.children.sort((a, b) => b.runs.length - a.runs.length).forEach(lay);
+    n.y = n.children.reduce((s, x) => s + x.y, 0) / n.children.length;
+  };
+  lay(root);
+  const H = Math.max(1, leafY) * 34 + 10, X = d => 18 + d * 175, Y = y => 18 + y * 34;
+  let edges = '', nodes = '';
+  const curRun = S.run;
+  const walk = n => n.children.forEach(ch => {
+    const x1 = X(n.depth) + (n.depth ? 120 : 26), y1 = Y(n.y), x2 = X(ch.depth), y2 = Y(ch.y), k = ch.runs.length;
+    const isCur = ch.runs.includes(curRun);
+    edges += `<path class="edge ${ch.label === 'answer' ? 'answer' : ''} ${isCur ? 'cur' : ''}" stroke-width="${1.5 + k * 1.6}" d="M${x1},${y1} C${x1 + 30},${y1} ${x2 - 30},${y2} ${x2},${y2}"/>`;
+    const mn = Math.min(...ch.ns), mx = Math.max(...ch.ns), times = mx > 1 ? ` ×${mn === mx ? mn : mn + '–' + mx}` : '';
+    const name = ch.label === 'answer' ? 'answers' : ch.label;
+    nodes += `<g class="node" data-run="${ch.runs.includes(curRun) ? curRun : ch.runs[0]}"><text x="${x2 + 6}" y="${y2 + 4}" ${ch.label === 'answer' ? '' : 'font-family="ui-monospace, Menlo, monospace"'}>${esc(name)}${times}</text>
+      <text class="count" x="${x2 + 6}" y="${y2 - 8}">${k} run${k > 1 ? 's' : ''}</text></g>`;
+    if (ch.ends) {
+      const dx = x2 + 10 + (name.length + times.length) * 7.4;
+      nodes += ch.ends.map((i, j) => `<circle data-run="${i}" class="node" cx="${dx + j * 15}" cy="${y2}" r="5.5" fill="${all[i].end.passed ? '#45c486' : '#ff5f5f'}" ${i === curRun ? 'stroke="#8b6cff" stroke-width="2.5"' : ''}><title>Run ${i + 1}: ${all[i].end.passed ? 'right' : 'not right'}</title></circle>`).join('');
+    }
+    walk(ch);
+  });
+  walk(root);
+  nodes += `<text x="0" y="${Y(root.y) + 4}" fill="#8a92a6">task</text>`;
+  const W = 18 + 6 * 175 + 200;
+  return `<svg class="tree" width="${W}" height="${H}">${edges}${nodes}</svg>`;
+}
+
+function summarySentence(all, c) {
+  const fin = all.filter(r => c >= r.dur), n = all.length;
+  if (!fin.length) {
+    const started = all.filter(r => r.moves.some(m => m.t <= c)).length;
+    return started ? `Ten runs of the same task, side by side. ${started} have made their first move.` : 'Ten runs of the same task, with the same instructions and tools.';
+  }
+  const right = fin.filter(r => r.end.passed).length;
+  const firsts = {}; all.forEach(r => { const m = r.moves[0]; if (m && m.t <= c) firsts[m.label] = (firsts[m.label] || 0) + 1; });
+  const [topFirst, topN] = Object.entries(firsts).sort((a, b) => b[1] - a[1])[0] || [];
+  let s = fin.length < n ? `${fin.length} of ${n} finished so far: ${right} right. ` : `${right} of ${n} got it right. `;
+  if (topFirst && topN < n) s += `${topN} of ${n} started with ${topFirst === 'answer' ? 'an answer straight away' : topFirst}. `;
+  else if (topFirst && fin.length === n) s += `All ${n} started with ${topFirst === 'answer' ? 'an answer' : topFirst}. `;
+  const wrong = fin.filter(r => !r.end.passed);
+  if (wrong.length && fin.length === n) {
+    const tools = DATA.tasks[S.task].tools.map(t => t.name);
+    const telling = tools.find(t => wrong.every(r => !r.moves.some(m => m.label.includes(t))) && fin.some(r => r.end.passed && r.moves.some(m => m.label.includes(t))));
+    if (telling) s += `${wrong.length === 1 ? 'The wrong one' : `All ${wrong.length} wrong ones`} never used ${telling}.`;
+    else {
+      const reasons = {}; wrong.forEach(r => r.end.reasons.forEach(x => reasons[x] = (reasons[x] || 0) + 1));
+      const [rs, rn] = Object.entries(reasons).sort((a, b) => b[1] - a[1])[0] || [];
+      if (rs) s += `${rn} of the wrong ones: ${rs}.`;
+    }
+  }
+  if (fin.length === n && right === n) {
+    const paths = new Set(all.map(r => r.moves.map(m => m.label + 'x' + m.n).join('>'))).size;
+    s += paths > 1 ? ` They took ${paths} different paths to get there.` : ' Every run took the same path.';
+  }
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+// ---------------------------------------------------------------- inspector
+function select(sel) { S.sel = sel; S.inspKey = ''; render(); }
+function renderInspector(st) {
+  const run = cur();
+  const reached = run.segs.filter(s => s.kind === 'model' && s.start <= S.clock).length;
+  const key = JSON.stringify([S.sel, S.task, S.model, S.run, S.sel.kind === 'turn' ? Math.min(reached, S.sel.turn) : 0, S.sel.kind === 'turn' ? st.done || (st.lastModel && st.lastModel.turn > S.sel.turn) : 0]);
+  if (key === S.inspKey) return;
+  S.inspKey = key;
+  const el = $('insp');
+  if (S.sel.kind === 'turn') return renderTurn(el, run, S.sel.turn);
+  const id = S.sel.id, kind = id.startsWith('tool-') ? 'tool' : id, x = EXPLAIN[kind];
+  let title = x.title;
+  if (kind === 'tool') { const t = DATA.tasks[S.task].tools.find(t => 'tool-' + t.name === id); title = t.name; }
+  if (kind === 'model') title = DATA.models.find(m => m.id === S.model).label;
+  el.style.setProperty('--c', KIND[kind]);
+  el.innerHTML = `<div class="k">${x.k}</div><h2 ${kind === 'tool' ? 'class="mono"' : ''}>${esc(title)}</h2>
+    <p>${x.what}</p>${x.why ? `<h4>Why it matters</h4><p>${x.why}</p>` : ''}
+    <h4>What to look for</h4><div class="callout">${x.look}</div>
+    ${kind === 'tool' ? `<h4>Its description, as the model sees it</h4><p class="mono" style="color:var(--muted)">${esc(DATA.tasks[S.task].tools.find(t => 'tool-' + t.name === id).description)}</p>` : ''}
+    ${kind === 'task' ? `<h4>The instructions it gets first</h4><p style="color:var(--muted)">${esc(DATA.tasks[S.task].instructions)}</p>` : ''}
+    <h4>Try</h4><p class="small">Click a turn in the strip below to see exactly what the model was sent on that turn. Switch to “10 runs” to see the same task go different ways.</p>`;
+}
+function renderTurn(el, run, turn) {
+  const seg = run.segs.find(s => s.kind === 'model' && s.turn === turn);
+  el.style.setProperty('--c', KIND.model);
+  if (!seg || seg.start > S.clock) { el.innerHTML = '<div class="empty">This turn has not happened yet.</div>'; return; }
+  const { total, parts } = partsScaled(seg), f = seg.fin, calls = f.tool_calls || [];
+  const results = run.segs.filter(s => s.kind === 'tool' && s.turn === turn && s.start <= S.clock);
+  el.innerHTML = `<div class="k">Turn ${turn}, slowly</div><h2>What the model was sent</h2>
+    <p class="small">Everything below went to the model in one go. It knows nothing else: no memory of earlier turns except what is written here.</p>
+    <div class="limitbar"><span style="width:${Math.max(0.6, total / seg.sent.limit * 100)}%"></span></div>
+    <div class="small">≈${fmtTok(total)} of the ${fmtTok(seg.sent.limit)} tokens it can take (${(total / seg.sent.limit * 100).toFixed(1)}%)</div>
+    <div class="bar" style="height:14px;margin-top:10px">${barHtml(parts, total)}</div>
+    <div style="margin-top:8px">${parts.map(p => `<div class="part"><span class="sw" style="background:${partBg(p.kind)}"></span>
+      <details><summary><span>${esc(p.label)}</span><span class="n">≈${p.n}</span></summary><pre>${esc(p.text)}</pre></details></div>`).join('')}</div>
+    ${f.thinking ? `<h4>What it wrote to itself first</h4><div class="thinkbox">${esc(f.thinking)}</div>
+      <p class="small">This is the model's own account before acting. It's a claim about its reasons, not proof of them.</p>` : ''}
+    <h4>What it did</h4>
+    ${calls.length ? calls.map(c => `<div class="didbox">→ ${esc(c.name)}(${esc(argsText(c.arguments))})</div>`).join('<div style="height:6px"></div>')
+      : `<div class="didbox answer">${esc(f.text || '(nothing)')}</div>`}
+    ${results.length ? `<h4>What came back</h4>${results.map(r => `<div class="didbox" style="color:var(--muted)">${esc(r.call.result)}</div>`).join('<div style="height:6px"></div>')}
+      <p class="small">This result is added to Memory. The model reads it on the next turn, along with everything else again.</p>` : ''}
+    <p class="small" style="margin-top:14px">This turn took ${(f.latency_ms / 1000).toFixed(1)} s. The model read ${fmtTok(f.prompt_tokens)} tokens and wrote ${fmtTok(f.completion_tokens)}${f.thinking ? ', most of them thinking' : ''}.</p>`;
+}
+
+// ---------------------------------------------------------------- controls
+function seg(id, items, get, set) {
+  const el = $(id);
+  el.innerHTML = items.map(([v, l]) => `<button data-v="${v}">${l}</button>`).join('');
+  el.querySelectorAll('button').forEach(b => b.onclick = () => { set(b.dataset.v); paintSeg(); });
+  const paintSeg = () => el.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === String(get())));
+  paintSeg();
+  return paintSeg;
+}
+function restart(play = true) { S.clock = 0; S.playing = play; S.inspKey = ''; if (S.sel.kind === 'turn') S.sel = { kind: 'brick', id: 'model' }; }
+function setup() {
+  S.model = DATA.models[0].id;
+  S.task = Object.keys(DATA.tasks)[0];
+  seg('taskSeg', Object.entries(DATA.tasks).map(([id, t]) => [id, t.title]), () => S.task, v => { S.task = v; S.run = 0; buildBoard(); restart(); render(); });
+  if (DATA.models.length > 1) seg('modelSeg', DATA.models.map(m => [m.id, m.short]), () => S.model, v => { S.model = v; S.run = 0; buildBoard(); restart(); render(); });
+  else { $('modelSeg').style.display = 'none'; $('modelLabel').textContent = DATA.models[0].short; }
+  seg('speedSeg', [['1', '1×'], ['4', '4×'], ['10', '10×']], () => S.speed, v => S.speed = +v);
+  seg('modeSeg', [['1', '1 run'], ['10', '10 runs']], () => S.mode, v => { S.mode = v; restart(); render(); });
+  $('play').onclick = () => { if (S.clock >= maxDur()) restart(); else S.playing = !S.playing; render(); };
+  $('restart').onclick = () => { restart(); render(); };
+  $('step').onclick = () => {
+    S.playing = false;
+    const next = cur().segs.find(s => s.end > S.clock + 0.001);
+    S.clock = next ? next.end : cur().dur;
+    render();
+  };
+  $('note').innerHTML = DATA.note;
+  window.addEventListener('resize', fit);
+  buildBoard(); fit(); render();
+  let last = performance.now();
+  const tick = now => {
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (S.playing) {
+      S.clock += dt * S.speed;
+      if (S.clock >= maxDur() + 2.5) { S.clock = maxDur() + 2.5; S.playing = false; }
+      render();
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+  setTimeout(() => { S.playing = true; }, 700);
+}
+setup();
+</script>
+</body>
+</html>
