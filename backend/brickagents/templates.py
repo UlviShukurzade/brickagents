@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .bricks import defaults
 from .events import load
+from .runtime.checks import describe
 
 RECORDINGS = Path(__file__).resolve().parent / "recordings"
 DEFAULT_SET = "lmstudio-qwen-qwen3.5-4b-no-thinking"   # the default local model, picked in the M0 bake-off
@@ -47,6 +48,7 @@ TEMPLATES = [
                         "Keep answers short.",
         "task": "I want every Ursula K. Le Guin book you have in stock. How much do they cost together?",
         "tools": ["search_shelf", "calculator"],
+        "expect": {"contains_any": ["22.49"], "must_call": ["search_shelf"]},
     },
     {
         "id": "weather", "name": "Only what it's sent", "subtitle": "It knows only what is in front of it",
@@ -56,6 +58,7 @@ TEMPLATES = [
                         "Answer in one or two sentences.",
         "task": "I'm in Lisbon on Saturday. Should I plan the beach or the museum?",
         "tools": ["get_weather"],
+        "expect": {"contains_any": ["museum"], "must_call": ["get_weather"]},
     },
     {
         "id": "pricing", "name": "Ten answers", "subtitle": "It doesn't take the same path twice",
@@ -64,6 +67,7 @@ TEMPLATES = [
         "instructions": "You help shoppers with prices. Keep answers short.",
         "task": "A jacket costs €84. It's 25% off, and then 21% VAT is added to the discounted price. What do I pay?",
         "tools": ["calculator"],
+        "expect": {"contains_any": ["76.23"]},
     },
 ]
 
@@ -97,7 +101,12 @@ def graph_for(t: dict) -> dict:
 
 def list_templates() -> list[dict]:
     return [{**{k: t[k] for k in ("id", "name", "subtitle", "description")}, "graph": graph_for(t),
-             "recorded": [m["id"] for m in recordings(t["id"])]} for t in TEMPLATES]
+             "recorded": [m["id"] for m in recordings(t["id"])], "checks": checks_for(t)} for t in TEMPLATES]
+
+
+def checks_for(t: dict) -> dict:
+    """The template's check, and the task it was written for (it only applies to that task)."""
+    return {"task": t["task"], "expect": t["expect"], "words": describe(t["expect"])}
 
 
 def get_template(tid: str) -> dict | None:

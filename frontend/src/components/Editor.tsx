@@ -8,6 +8,8 @@ import { ReturnEdge, WireEdge, type Wire } from './Wires'
 import { maxDur, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 
 const nodeTypes = { brick: BrickNode }
+// leave room on the left for the run card floating over the canvas, when there is room to leave
+const fitPadding = (width: number) => ({ top: '24px', bottom: '24px', left: width > 900 ? '300px' : '24px', right: '24px' }) as const
 const edgeTypes = { wire: WireEdge, return: ReturnEdge }
 
 function Palette() {
@@ -64,9 +66,9 @@ function usePlayback() {
       const s = useStore.getState()
       if (s.player.playing && s.tab === 'build') {
         const f = selectFrame(s)
-        if (s.source === 'live' && s.live && s.live.status !== 'done') {
-          // follow the run as it happens, but never ahead of what has happened
-          const clock = Math.min(f ? f.run.dur : 0, s.player.clock + dt)
+        if (s.source === 'live' && f && !f.run.finished) {
+          // follow the run you're watching as it happens, but never ahead of what has happened
+          const clock = Math.min(f.run.dur, s.player.clock + dt)
           if (clock !== s.player.clock) s.setPlayer({ clock })
         } else {
           const end = maxDur(f, s.player.mode) + 2.5
@@ -149,11 +151,11 @@ function Canvas() {
     const a = flowToScreenPosition(added.position)
     const b = flowToScreenPosition({ x: added.position.x + w, y: added.position.y + h })
     if (a.x < box.left + 180 || a.y < box.top || b.x > box.right || b.y > box.bottom)
-      fitView({ padding: { top: '24px', bottom: '24px', left: '180px', right: '24px' }, maxZoom: 1, duration: 300 })
+      fitView({ padding: fitPadding(wrapRef.current?.clientWidth ?? 1200), maxZoom: 1, duration: 300 })
   }, [nodes, fitView, flowToScreenPosition])
 
   useEffect(() => {
-    const t = setTimeout(() => fitView({ padding: { top: '24px', bottom: '24px', left: '180px', right: '24px' }, maxZoom: 1 }), 60)
+    const t = setTimeout(() => fitView({ padding: fitPadding(wrapRef.current?.clientWidth ?? 1200), maxZoom: 1 }), 60)
     return () => clearTimeout(t)
   }, [project?.id, fitView])
 

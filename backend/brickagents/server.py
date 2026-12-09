@@ -15,7 +15,7 @@ from .bricks import catalog
 from .graph import CompileError, analyze
 from .jobs import manager
 from .providers import available
-from .templates import get_template, graph_for, list_templates, recordings
+from .templates import checks_for, get_template, graph_for, list_templates, recordings
 
 app = FastAPI(title="Brick Agents", version=__version__)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -72,6 +72,44 @@ def start_run(body: dict = Body(...)) -> dict:
     return {"id": job.id, "draw": job.draw}
 
 
+@app.post("/api/batches")
+def start_batch(body: dict = Body(...)) -> dict:
+    """Run a design n times (10 by default): {graph, project_id?, n?, dry_run?, fresh?, checks?}.
+    The same tries as last time unless fresh: an unchanged design comes back from the recording."""
+    graph = body.get("graph") or bad("Send the design to run.")
+    try:
+        batch = manager.start_batch(graph, n=body.get("n", 10), project_id=body.get("project_id"),
+                                    dry_run=bool(body.get("dry_run", True)), fresh=bool(body.get("fresh")),
+                                    expect=(body.get("checks") or {}).get("expect"))
+    except CompileError as e:
+        bad(f"Can't run this design yet: {e}")
+    return {"id": batch.id, "offset": batch.offset, "runs": [{"id": j.id, "draw": j.draw} for j in batch.jobs]}
+
+
+@app.get("/api/batches/{batch_id}")
+def batch_state(batch_id: str, since: str = "") -> dict:
+    """since: one cursor per run, comma-separated (how many events of each the editor already has)."""
+    batch = manager.batch(batch_id) or bad("No such batch.", 404)
+    cursors = [int(x) for x in since.split(",") if x.strip().isdigit()]
+    return batch.state(cursors)
+
+
+@app.post("/api/batches/{batch_id}/stop")
+def stop_batch(batch_id: str) -> dict:
+    batch = manager.batch(batch_id) or bad("No such batch.", 404)
+    for j in batch.jobs:
+        manager.stop(j.id)
+    return {"ok": True}
+
+
+@app.post("/api/batches/{batch_id}/answer")
+def answer_batch(batch_id: str, body: dict = Body(...)) -> dict:
+    """A person's answer to every run waiting at a Human check: {approve: true|false}."""
+    batch = manager.batch(batch_id) or bad("No such batch.", 404)
+    answered = sum(manager.answer(j.id, bool(body.get("approve"))) for j in batch.jobs)
+    return {"answered": answered}
+
+
 @app.get("/api/runs/{run_id}")
 def run_state(run_id: str, since: int = 0) -> dict:
     return manager.state(run_id, max(0, since)) or bad("No such run.", 404)
@@ -109,7 +147,7 @@ def create_project(body: dict = Body(...)) -> dict:
         t = get_template(tid)
         if not t:
             bad("No such template.", 404)
-        return store.save_project({"name": t["name"], "template": tid, "graph": graph_for(t)})
+        return store.save_project({"name": t["name"], "template": tid, "graph": graph_for(t), "checks": checks_for(t)})
     graph = body.get("graph") or {"nodes": [], "edges": []}
     return store.save_project({"name": str(body.get("name") or "Untitled agent"), "template": None, "graph": graph})
 
@@ -124,7 +162,7 @@ def put_project(pid: str, body: dict = Body(...)) -> dict:
     old = store.get_project(pid)
     if not old:
         bad("No such project.", 404)
-    keep = {k: old[k] for k in ("id", "created", "template") if k in old}
+    keep = {k: old[k] for k in ("id", "created", "template", "checks") if k in old}
     return store.save_project({**old, **{k: body[k] for k in ("name", "graph") if k in body}, **keep})
 
 

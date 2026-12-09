@@ -422,3 +422,5 @@ label.rc-row { cursor: pointer; }
 .b-result.dry { color: var(--warn); font-family: inherit; }
 .badge-cached { color: var(--faint); }
 .cut-part { opacity: .55; text-decoration: line-through; text-decoration-color: rgba(255,255,255,.25); }
+.dot.answered { background: var(--accent); border-color: var(--accent); }
+.dot.broke { background: transparent; border: 2px dashed var(--bad); }

@@ -53,16 +53,25 @@ function LivePanel() {
   const analysis = useStore((s) => s.analysis)
   const models = useStore((s) => s.models)
   const dryRun = useStore((s) => s.dryRun)
+  const runCount = useStore((s) => s.runCount)
+  const watched = useStore((s) => s.player.run)
   // plain strings from the store: a new object on every read would make React re-render forever
   const modelKey = useStore((s) => {
     const m = s.nodes.find((n) => n.id === (frame?.fallback.model ?? '')) ?? s.nodes.find((n) => n.data.kind === 'Model')
     return m ? `${m.data.params.provider}\n${m.data.params.model}` : ''
   })
-  const model = modelKey ? { provider: modelKey.split('\n')[0], name: modelKey.split('\n')[1] } : null
+  const checkWords = useStore((s) => {
+    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
+    const c = s.project?.checks
+    return c ? (c.task === task ? c.words : 'changed') : ''
+  })
+  const [paidOk, setPaidOk] = useState(false)
   const { runLive, stopLive, answerLive, setPlayer } = useStore.getState()
 
+  const model = modelKey ? { provider: modelKey.split('\n')[0], name: modelKey.split('\n')[1] } : null
   const where = model && models?.[model.provider]
   const missing = model && where?.ok && model.provider === 'lmstudio' && where.models.length && !where.models.includes(model.name)
+  const paid = model?.provider === 'openai' || model?.provider === 'anthropic'
   const blocked = !model
     ? 'Add a Model brick to run it.'
     : analysis && !analysis.ok
@@ -71,17 +80,30 @@ function LivePanel() {
         ? where.help
         : missing
           ? `LM Studio doesn't have ${model.name}. In the Model brick, pick one it has: ${where!.models.join(', ')}.`
-          : null
+          : paid && !paidOk
+            ? `Runs on ${model.provider} cost money: ${runCount} runs make about ${runCount * 3} model calls. Tick the box to go ahead.`
+            : null
   const running = !!live && live.status !== 'done'
-  const end = frame?.live ? frame.run.end : null
-  const dry = (live?.events ?? []).filter((e) => e.type === 'tool_called' && e.dry)
-  const error = (live?.events ?? []).find((e) => e.type === 'error')
+  const runs = live?.runs ?? []
+  const counts = { done: runs.filter((r) => r.status === 'done').length, running: runs.filter((r) => r.status === 'running').length, waiting: runs.filter((r) => r.status === 'waiting').length, queued: runs.filter((r) => r.status === 'queued').length }
+  const me = runs[watched]
+  const events = me?.events ?? []
+  const dry = events.filter((e) => e.type === 'tool_called' && e.dry)
+  const error = events.find((e) => e.type === 'error')
+  const allCached = !running && runs.length > 0 && runs.every((r) => r.events.filter((e) => e.type === 'model_call_finished').every((e) => e.type === 'model_call_finished' && e.cached))
+  const someCalls = runs.some((r) => r.events.some((e) => e.type === 'model_call_finished'))
   const turns = frame?.live ? frame.now.turn : 0
   const maxTurns = frame?.live ? frame.run.maxTurns : 8
+  const end = frame?.live ? frame.run.end : null
 
   return (
     <>
       <TaskBox />
+      {checkWords === 'changed' ? (
+        <div className="rc-note">You changed the task, so nothing says right or wrong: the template's check was for its own task.</div>
+      ) : checkWords ? (
+        <div className="rc-note">{checkWords}</div>
+      ) : null}
       {model && (
         <div className="rc-model-line">
           <span className={`dot ${where ? (where.ok && !missing ? 'good' : 'bad') : ''}`} />
@@ -89,30 +111,65 @@ function LivePanel() {
           <span className="muted"> · {model.provider === 'lmstudio' ? 'LM Studio' : model.provider}</span>
         </div>
       )}
+      <div className="rc-row">
+        <span className="label">Runs</span>
+        <div className="segmented">
+          {[1, 10].map((n) => (
+            <button key={n} className={runCount === n ? 'active' : ''} onClick={() => useStore.setState({ runCount: n })} disabled={running}>
+              {n === 1 ? 'Once' : `${n} tries`}
+            </button>
+          ))}
+        </div>
+      </div>
       <label className="rc-row" title="Tools marked 'Changes things' (like sending a message) are faked: the call is recorded, nothing happens.">
         <span className="label">Fake tools that change things</span>
         <button className={`toggle ${dryRun ? 'on' : ''}`} onClick={() => useStore.setState({ dryRun: !dryRun })} role="switch" aria-checked={dryRun}>
           <span />
         </button>
       </label>
+      {paid && (
+        <label className="rc-row">
+          <span className="label">I know this costs money</span>
+          <input type="checkbox" checked={paidOk} onChange={(e) => setPaidOk(e.target.checked)} />
+        </label>
+      )}
       <div className="rc-controls">
         {running ? (
           <button className="btn danger small" onClick={stopLive}>
             ■ Stop
           </button>
         ) : (
-          <button className="btn primary small" onClick={runLive} disabled={!!blocked}>
-            ▶ {live ? 'Run again' : 'Run'}
+          <button className="btn primary small" onClick={() => runLive(false)} disabled={!!blocked}>
+            ▶ {runCount === 1 ? 'Run' : `Run ${runCount}`}
           </button>
         )}
         {live && !running && (
-          <button className="btn small" onClick={() => setPlayer({ clock: 0, playing: true })} title="Play this run again from the start">
-            ↺ Watch again
+          <button className="btn small" onClick={() => runLive(true)} disabled={!!blocked} title="Different tries: the model answers afresh instead of the same tries coming back">
+            New tries
+          </button>
+        )}
+        {live && !running && (
+          <button className="btn small" onClick={() => setPlayer({ clock: 0, playing: true })} title="Play the run you're watching again from the start">
+            ↺
           </button>
         )}
       </div>
       {blocked && !running && <div className="rc-note rc-block">{blocked}</div>}
-      {live && (
+      {live && runs.length > 1 && (
+        <div className="rc-note">
+          {counts.done} of {runs.length} finished
+          {counts.running ? ` · ${counts.running} running` : ''}
+          {counts.queued ? ` · ${counts.queued} waiting their turn` : ''}
+          {counts.waiting ? ` · ${counts.waiting} waiting for you` : ''}. You're watching run {watched + 1}; click a dot under the canvas to watch another.
+        </div>
+      )}
+      {allCached && someCalls && (
+        <div className="rc-note">
+          These are the same tries as last time: nothing in the design changed, so they came back from the recording, with no model calls. Press New tries for fresh
+          ones.
+        </div>
+      )}
+      {me && me.status !== 'queued' && (
         <div className="rc-bars">
           <div className="rc-bar-row">
             <span>Turns</span>
@@ -125,29 +182,41 @@ function LivePanel() {
           </div>
           <div className="rc-bar-row">
             <span>Time</span>
-            <span className="muted small">{(frame?.live ? Math.min(frame.clock, frame.run.dur) : live.now).toFixed(1)} s</span>
-            <span className="muted small">{running ? <Spinner /> : 'free, on this computer'}</span>
+            <span className="muted small">{(frame?.live ? Math.min(frame.clock, frame.run.dur) : me.now).toFixed(1)} s</span>
+            <span className="muted small">{me.status === 'done' ? (paid ? 'paid' : 'free, on this computer') : <Spinner />}</span>
           </div>
         </div>
       )}
-      {live?.status === 'waiting' && (
+      {counts.waiting > 0 && (
         <div className="callout warn rc-human">
-          <b>The Human check wants your OK</b>
-          <div className="rc-show">{(frame?.now.active.kind === 'waiting' && frame.now.active.show) || 'Approve to let the run go on.'}</div>
+          <b>
+            {counts.waiting === 1 ? 'A run is' : `${counts.waiting} runs are`} waiting for your OK at the Human check
+          </b>
+          <div className="rc-show">{(frame?.now.active.kind === 'waiting' && frame.now.active.show) || 'Approve to let them go on.'}</div>
           <div className="rc-controls">
             <button className="btn small primary" onClick={() => answerLive(true)}>
-              Approve
+              Approve{counts.waiting > 1 ? ' all' : ''}
             </button>
             <button className="btn small" onClick={() => answerLive(false)}>
-              Say no
+              Say no{counts.waiting > 1 ? ' to all' : ''}
             </button>
           </div>
         </div>
       )}
       {end && frame?.now.done && (
         <div className="rc-why">
-          <b>Stopped because {stopWords(end)}</b> after {end.turns} turn{end.turns === 1 ? '' : 's'}.
-          {error && error.type === 'error' && <div className="rc-note" style={{ color: '#ffc2c2' }}>{error.message}</div>}
+          <b>Run {watched + 1} stopped because {stopWords(end)}</b> after {end.turns} turn{end.turns === 1 ? '' : 's'}.{' '}
+          {end.passed === true && <span style={{ color: 'var(--good)' }}>The answer is right.</span>}
+          {end.passed === false && (
+            <>
+              <span style={{ color: 'var(--bad)' }}>Not right:</span> {end.reasons.join('; ')}.
+            </>
+          )}
+          {error && error.type === 'error' && (
+            <div className="rc-note" style={{ color: '#ffc2c2' }}>
+              {error.message}
+            </div>
+          )}
         </div>
       )}
       {dry.length > 0 && (
@@ -162,7 +231,9 @@ function LivePanel() {
           )}
         </div>
       )}
-      {!live && !blocked && <div className="rc-note">Runs your design on this model, live. Each run is a fresh try, so two runs can go different ways.</div>}
+      {!live && !blocked && (
+        <div className="rc-note">Runs your design on this model, live, {runCount === 1 ? 'once' : `${runCount} times`}. Each try can go a different way.</div>
+      )}
     </>
   )
 }

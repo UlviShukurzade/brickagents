@@ -1,4 +1,4 @@
-import { selectFrame, useStore, fmtTok, type Frame } from '../store'
+import { dotClass, selectFrame, useStore, fmtTok, type Frame } from '../store'
 import { moveLabel, partsScaled, summarySentence, treeOf, type ModelSeg, type TreeNode } from '../player'
 import { Bar } from './BrickNode'
 
@@ -22,13 +22,14 @@ export default function RunsPanel() {
     )
 
   const { run, runs, clock, now } = frame
-  const pick = (i: number) => setPlayer({ run: i })
+  // watch another run: jump to where it has got to, and follow it if it's still going
+  const pick = (i: number) => setPlayer({ run: i, clock: runs[i].dur, playing: true })
   return (
     <section className="runs-panel">
       <div className="runs-head">
         <span className="summary">
           {mode === '10'
-            ? summarySentence(runs, clock, run.tools)
+            ? summarySentence(runs, frame.treeClock, run.tools)
             : run.segs.some((s) => s.kind === 'model' && s.start <= clock)
               ? `${frame.live ? 'Your run' : 'One run'}, turn by turn. Click a turn to see exactly what the model was sent.`
               : 'Each turn appears here as it happens.'}
@@ -40,7 +41,7 @@ export default function RunsPanel() {
               <span
                 key={i}
                 title={`Run ${i + 1}`}
-                className={`dot ${clock >= r.dur ? (r.end.passed ? 'good' : 'bad') : ''} ${i === runIdx ? 'cur' : ''}`}
+                className={`dot ${dotClass(r, frame.live ? r.finished : clock >= r.dur)} ${i === runIdx ? 'cur' : ''}`}
                 onClick={() => pick(i)}
               />
             ))}
@@ -84,9 +85,9 @@ export default function RunsPanel() {
 }
 
 function Tree({ frame, onPick }: { frame: Frame; onPick: (i: number) => void }) {
-  const { runs, clock } = frame
+  const { runs, treeClock } = frame
   const cur = useStore((s) => s.player.run)
-  const root = treeOf(runs, clock)
+  const root = treeOf(runs, treeClock)
   let leaf = 0
   const lay = (n: TreeNode) => {
     if (!n.children.length) {
@@ -145,13 +146,13 @@ function Tree({ frame, onPick }: { frame: Frame; onPick: (i: number) => void }) 
               cx={dx + j * 15}
               cy={y2}
               r={5.5}
-              fill={runs[i].end.passed ? '#45c486' : '#ff5f5f'}
-              stroke={i === cur ? '#8b6cff' : undefined}
-              strokeWidth={i === cur ? 2.5 : undefined}
+              fill={({ good: '#45c486', bad: '#ff5f5f', answered: '#8b6cff', broke: 'transparent', '': '#5d6578' } as Record<string, string>)[dotClass(runs[i], true)]}
+              stroke={i === cur ? '#8b6cff' : dotClass(runs[i], true) === 'broke' ? '#ff5f5f' : undefined}
+              strokeWidth={i === cur ? 2.5 : dotClass(runs[i], true) === 'broke' ? 1.5 : undefined}
               onClick={() => onPick(i)}
             >
               <title>
-                Run {i + 1}: {runs[i].end.passed ? 'right' : 'not right'}
+                Run {i + 1}: {runs[i].end.passed === true ? 'right' : runs[i].end.passed === false ? 'not right' : runs[i].end.stop_reason}
               </title>
             </circle>,
           ),

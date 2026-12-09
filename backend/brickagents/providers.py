@@ -40,16 +40,30 @@ class ProviderError(RuntimeError):
     pass
 
 
+RETRY_WAITS = (2.0, 5.0)   # a model server that is still loading the model can fail the first requests
+
+
+def _plain(detail: str) -> str:
+    """An error page as one line of text."""
+    text = re.sub(r"<[^>]+>", " ", detail)
+    return re.sub(r"\s+", " ", text).strip()[:300]
+
+
 def _request(url: str, body: dict, headers: dict | None = None, timeout: float = 600):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", **(headers or {})})
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:500]
-        raise ProviderError(f"The model server said no (HTTP {e.code}): {detail}") from None
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-        raise ProviderError(f"Can't reach {url.split('/v1')[0].split('/api')[0]}: {getattr(e, 'reason', e)}") from None
+    data = json.dumps(body).encode()
+    for attempt in range(len(RETRY_WAITS) + 1):
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            detail = _plain(e.read().decode(errors="replace"))
+            if e.code in (500, 502, 503) and attempt < len(RETRY_WAITS):
+                time.sleep(RETRY_WAITS[attempt])
+                continue
+            raise ProviderError(f"The model server said no (HTTP {e.code}): {detail}") from None
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            raise ProviderError(f"Can't reach {url.split('/v1')[0].split('/api')[0]}: {getattr(e, 'reason', e)}") from None
 
 
 def _get(url: str, timeout: float = 2) -> dict:

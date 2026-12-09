@@ -1,6 +1,6 @@
 import { memo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
-import { fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
+import { dotClass, fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 import { argsText, historyParts, partBg, partsScaled, stopWords, type ModelSeg, type ScaledPart, type Seg } from '../player'
 import type { PortSpec } from '../api'
 
@@ -282,7 +282,7 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
             {f.ten && (
               <div className="dots">
                 {f.runs.map((r, i) => (
-                  <span key={i} className={`dot ${f.ten!.states[i].done ? (r.end.passed ? 'good' : 'bad') : ''}`} />
+                  <span key={i} className={`dot ${dotClass(r, f.ten!.states[i].done)}`} />
                 ))}
               </div>
             )}

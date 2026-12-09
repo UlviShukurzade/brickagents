@@ -16,6 +16,7 @@ export type Seg =
   | (SegBase & { kind: 'waiting'; show: string })
   | (SegBase & { kind: 'human'; approved: boolean })
   | (SegBase & { kind: 'error'; message: string })
+  | (SegBase & { kind: 'queued' })
   | (SegBase & { kind: 'done'; fin: RunFinished })
 
 export type ModelSeg = Extract<Seg, { kind: 'model' }>
@@ -85,7 +86,10 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
     }
   }
   const finished = !!end
-  if (!end && live) {
+  if (!end && live && !events.length) {
+    // waiting for its place in the queue: two runs go at a time on a model on this computer
+    segs.push({ kind: 'queued', turn: 0, start: 0, end: 0.01, brick: null, pending: true })
+  } else if (!end && live) {
     // still going: what is happening right now
     const elapsed = Math.max(0, live.now - lastT)
     if (sent) {
@@ -207,12 +211,22 @@ export type TreeNode = {
   y?: number
 }
 
+const DEEP = 6 // past this many moves, a branch only one run took folds into one leaf
+
 export function treeOf(runs: Run[], c: number): TreeNode {
   const root: TreeNode = { label: 'start', depth: 0, runs: [], ns: [], children: [] }
   runs.forEach((r, i) => {
     let node = root
     node.runs.push(i)
-    for (const m of r.moves.filter((m) => m.t <= c)) {
+    const moves = r.moves.filter((m) => m.t <= c)
+    for (const [k, m] of moves.entries()) {
+      if (node.depth >= DEEP && node.runs.length === 1) {
+        const rest = moves.length - k
+        const ch: TreeNode = { label: `+${rest} more step${rest === 1 ? '' : 's'}`, depth: node.depth + 1, runs: [i], ns: [1], children: [] }
+        node.children.push(ch)
+        node = ch
+        break
+      }
       let ch = node.children.find((x) => x.label === m.label)
       if (!ch) {
         ch = { label: m.label, depth: node.depth + 1, runs: [], ns: [], children: [] }
@@ -237,23 +251,32 @@ export function summarySentence(runs: Run[], c: number, toolNames: string[]): st
       ? `${n} runs of the same task, side by side. ${started} have made their first move.`
       : `${n} runs of the same task, with the same instructions and tools.`
   }
+  const broke = fin.filter((r) => r.end.stop_reason === 'error' || r.end.stop_reason === 'stopped')
+  const checked = fin.some((r) => r.end.passed != null)
   const right = fin.filter((r) => r.end.passed).length
+  const answered = fin.filter((r) => r.end.stop_reason === 'answered').length
   const firsts: Record<string, number> = {}
   runs.forEach((r) => {
     const m = r.moves[0]
     if (m && m.t <= c) firsts[m.label] = (firsts[m.label] ?? 0) + 1
   })
   const [topFirst, topN] = Object.entries(firsts).sort((a, b) => b[1] - a[1])[0] ?? []
-  let s = fin.length < n ? `${fin.length} of ${n} finished so far: ${right} right. ` : `${right} of ${n} got it right. `
+  let s = !checked
+    ? fin.length < n
+      ? `${fin.length} of ${n} finished so far: ${answered} answered. `
+      : `${answered} of ${n} answered${answered < n ? ` (${n - answered} didn't)` : ''}. `
+    : fin.length < n
+      ? `${fin.length} of ${n} finished so far: ${right} right. `
+      : `${right} of ${n} got it right. `
   const what = (l: string) => (l === 'answer' ? 'an answer straight away' : l)
   if (topFirst && topN! < n) s += `${topN} of ${n} started with ${what(topFirst)}. `
   else if (topFirst && fin.length === n) s += `All ${n} started with ${what(topFirst)}. `
-  const wrong = fin.filter((r) => !r.end.passed)
+  const wrong = fin.filter((r) => r.end.passed === false)
   if (wrong.length && fin.length === n) {
     const telling = toolNames.find(
       (t) => wrong.every((r) => !r.moves.some((m) => m.label.includes(t))) && fin.some((r) => r.end.passed && r.moves.some((m) => m.label.includes(t))),
     )
-    if (telling) s += `${wrong.length === 1 ? 'The wrong one' : `All ${wrong.length} wrong ones`} never used ${telling}.`
+    if (telling) s += `${wrong.length === 1 ? 'The wrong one' : wrong.length === 2 ? 'Both wrong ones' : `All ${wrong.length} wrong ones`} never used ${telling}. `
     else {
       const reasons: Record<string, number> = {}
       wrong.forEach((r) => r.end.reasons.forEach((x) => (reasons[x] = (reasons[x] ?? 0) + 1)))
@@ -261,9 +284,10 @@ export function summarySentence(runs: Run[], c: number, toolNames: string[]): st
       if (rs) s += `${rn} of the wrong ones: ${rs}.`
     }
   }
-  if (fin.length === n && right === n) {
+  if (broke.length) s += ` ${broke.length === 1 ? 'One run' : `${broke.length} runs`} broke or ${broke.length === 1 ? 'was' : 'were'} stopped, so ${broke.length === 1 ? 'it isn\'t' : 'they aren\'t'} counted.`
+  if (fin.length === n && (checked ? right === n : answered === n)) {
     const paths = new Set(runs.map((r) => r.moves.map((m) => `${m.label}x${m.n}`).join('>'))).size
-    s += paths > 1 ? ` They took ${paths} different paths to get there.` : ' Every run took the same path.'
+    s += paths > 1 ? ` They took ${paths} different paths.` : ' Every run took the same path.'
   }
   return s.replace(/\s+/g, ' ').trim()
 }

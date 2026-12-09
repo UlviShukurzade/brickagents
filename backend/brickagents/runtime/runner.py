@@ -18,6 +18,7 @@ from typing import Callable
 from ..graph import compile_plan
 from ..providers import Provider, ProviderError, for_model
 from . import context
+from .checks import check
 from .tools import check_args, run_tool, spec_for
 
 Emit = Callable[..., dict]
@@ -53,14 +54,14 @@ class Runner:
     def __init__(self, graph: dict, *, emit: Emit, task: str | None = None, draw: int = 1, dry_run: bool = True,
                  ask_human: AskHuman | None = None, stopped: Callable[[], bool] = lambda: False,
                  partial: PartialFn | None = None, provider_for: Callable[[dict], Provider] = for_model,
-                 wrap: Callable[[Provider], Provider] = lambda p: p):
+                 wrap: Callable[[Provider], Provider] = lambda p: p, expect: dict | None = None):
         self.plan = compile_plan(graph)
         self.graph = graph
         self.nodes = self.plan["nodes"]
         self.emit, self.draw, self.dry_run = emit, draw, dry_run
         self.ask_human = ask_human or (lambda brick, show: True)
         self.stopped, self.partial = stopped, partial
-        self.provider_for, self.wrap = provider_for, wrap
+        self.provider_for, self.wrap, self.expect = provider_for, wrap, expect
         task_node = next(n for n in self.nodes.values() if n["type"] == "Task")
         self.task = task if task is not None else str(task_node["params"].get("task", ""))
         stops = [n["params"].get("max_turns", 8) for n in self.nodes.values() if n["type"] == "Stop"]
@@ -133,8 +134,14 @@ class Runner:
         except ProviderError as e:
             self.emit("error", message=str(e), turn=self.turn)
             stop = "error"
-        return self.emit("run_finished", stop_reason=stop, answer=answer if stop == "answered" else None,
-                         passed=None, reasons=[], turns=self.turn, called=self.called, totals=self.totals,
+        final = answer if stop == "answered" else None
+        verdict = check(self.expect, final, self.called) if self.expect else {"passed": None, "reasons": []}
+        if self.expect and stop in ("turn_limit", "rejected"):
+            verdict = {"passed": False, "reasons": ["it hit the turn limit" if stop == "turn_limit" else "a person said no"]}
+        elif stop in ("error", "stopped"):
+            verdict = {"passed": None, "reasons": []}    # a run that broke or was stopped isn't right or wrong
+        return self.emit("run_finished", stop_reason=stop, answer=final, passed=verdict["passed"],
+                         reasons=verdict["reasons"], turns=self.turn, called=self.called, totals=self.totals,
                          seconds=round(time.monotonic() - t0, 2), brick=stop_brick)
 
     def model_loop(self, mid: str, message: str) -> str | None:

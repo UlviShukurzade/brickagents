@@ -4,6 +4,7 @@ import { addEdge } from '@xyflow/react'
 import { api, type Analysis, type Availability, type Catalog, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
 import type { RunEvent } from './events'
 import { at, prep, type At, type Run, type Seg } from './player'
+export type { Run }
 
 export type BrickData = { kind: string; params: Record<string, unknown> }
 export type BrickNode = Node<BrickData, 'brick'>
@@ -20,16 +21,18 @@ export type Player = {
   speed: number
 }
 
-/** A run going on now (or just finished), read from the backend a little at a time. */
-export type Live = {
+/** One run of a live batch, read from the backend a little at a time. */
+export type LiveRun = {
   id: string
   draw: number
   events: RunEvent[]
   partial: LivePartial | null
-  status: 'running' | 'waiting' | 'done'
+  status: 'queued' | 'running' | 'waiting' | 'done'
   waiting: string | null
   now: number
 }
+/** Your design's runs going on now (or just finished): several tries of the same task. */
+export type Live = { id: string; offset: number; runs: LiveRun[]; status: 'running' | 'waiting' | 'done' }
 
 type State = {
   system: SystemInfo | null
@@ -51,6 +54,7 @@ type State = {
   live: Live | null
   models: Availability | null
   dryRun: boolean
+  runCount: number // how many tries each press of Run starts
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
@@ -71,7 +75,7 @@ type State = {
   selectTurn: (turn: number | null) => void
   setSource: (source: 'live' | 'recorded') => void
   refreshModels: () => Promise<void>
-  runLive: () => Promise<void>
+  runLive: (fresh?: boolean) => Promise<void>
   pollLive: () => Promise<void>
   stopLive: () => Promise<void>
   answerLive: (approve: boolean) => Promise<void>
@@ -157,6 +161,7 @@ export const useStore = create<State>((set, get) => ({
   live: null,
   models: null,
   dryRun: true,
+  runCount: 10,
 
   init: async () => {
     const [system, catalog] = await Promise.all([api.system(), api.catalog()])
@@ -306,7 +311,14 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setPlayer: (patch) => set({ player: { ...get().player, ...patch } }),
-  setSource: (source) => set({ source, selTurn: null, player: { ...get().player, clock: source === 'live' ? (get().live ? 1e9 : 0) : 0, playing: source === 'recorded', mode: source === 'live' ? '1' : get().player.mode, run: source === 'live' ? 0 : get().player.run } }),
+  setSource: (source) => {
+    const live = get().live
+    set({
+      source,
+      selTurn: null,
+      player: { ...get().player, clock: source === 'live' ? (live ? 1e9 : 0) : 0, playing: source === 'recorded', mode: source === 'live' ? (live && live.runs.length > 1 ? '10' : '1') : get().player.mode, run: 0 },
+    })
+  },
 
   refreshModels: async () => {
     try {
@@ -316,15 +328,23 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  runLive: async () => {
+  runLive: async (fresh = false) => {
     const s = get()
     if (!s.project) return
+    // the template's check only applies to the task it was written for
+    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
+    const checks = s.project.checks && s.project.checks.task === task ? s.project.checks : null
     try {
-      const { id, draw } = await api.startRun({ graph: s.graph(), project_id: s.project.id, dry_run: s.dryRun })
+      const b = await api.startBatch({ graph: s.graph(), project_id: s.project.id, n: s.runCount, dry_run: s.dryRun, fresh, checks })
       set({
         source: 'live',
-        live: { id, draw, events: [], partial: null, status: 'running', waiting: null, now: 0 },
-        player: { ...get().player, clock: 0, playing: true, mode: '1', run: 0 },
+        live: {
+          id: b.id,
+          offset: b.offset,
+          status: 'running',
+          runs: b.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })),
+        },
+        player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 },
         selTurn: null,
       })
     } catch (e) {
@@ -337,10 +357,20 @@ export const useStore = create<State>((set, get) => ({
     if (!l || l.status === 'done' || polling) return
     polling = true
     try {
-      const st = await api.runState(l.id, l.events.length)
+      const st = await api.batchState(l.id, l.runs.map((r) => r.events.length))
       const cur = get().live
-      if (!cur || cur.id !== l.id || cur.events.length !== l.events.length) return
-      set({ live: { ...cur, events: st.events.length ? [...cur.events, ...st.events] : cur.events, partial: st.partial, status: st.status, waiting: st.waiting, now: st.now ?? cur.now } })
+      if (!cur || cur.id !== l.id || cur.runs.some((r, i) => r.events.length !== l.runs[i].events.length)) return
+      set({
+        live: {
+          ...cur,
+          status: st.status,
+          runs: cur.runs.map((r, i) => {
+            const u = st.runs[i]
+            if (!u) return r
+            return { ...r, events: u.events.length ? [...r.events, ...u.events] : r.events, partial: u.partial, status: u.status, waiting: u.waiting, now: u.now ?? r.now }
+          }),
+        },
+      })
     } catch {
       /* try again on the next tick */
     } finally {
@@ -350,18 +380,19 @@ export const useStore = create<State>((set, get) => ({
 
   stopLive: async () => {
     const l = get().live
-    if (l && l.status !== 'done') await api.stopRun(l.id).catch(() => {})
+    if (l && l.status !== 'done') await api.stopBatch(l.id).catch(() => {})
   },
 
   answerLive: async (approve) => {
     const l = get().live
     if (!l) return
     try {
-      await api.answerRun(l.id, approve)
+      await api.answerBatch(l.id, approve)
     } catch (e) {
       get().notify((e as Error).message, 'error')
     }
   },
+
   selectTurn: (turn) => {
     set({ selTurn: turn })
     if (turn != null) set({ nodes: get().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) })
@@ -375,6 +406,7 @@ export type Fallback = { model: string | null; tools: Record<string, string>; st
 export type Frame = {
   title: string
   live: boolean
+  treeClock: number // the tree shows everything known so far of a live batch
   runs: Run[]
   run: Run
   now: At
@@ -419,22 +451,28 @@ export function selectFrame(s: State): Frame | null {
   const fallback = fallbackOf(s.nodes, s.edges)
   const clock = s.player.clock
   if (s.source === 'live') {
-    if (s.live && s.live.events.length) {
-      const run = prep(s.live.events, s.live.draw, s.live.status === 'done' ? undefined : { partial: s.live.partial, now: s.live.now })
-      frame = { title: `Your design, run ${s.live.draw}`, live: true, runs: [run], run, now: at(run, clock), clock, ten: null, fallback }
+    if (s.live && s.live.runs.length) {
+      const runs = s.live.runs.map((r) => prep(r.events, r.draw, r.status === 'done' ? undefined : { partial: r.partial, now: r.now }))
+      const run = runs[Math.min(s.player.run, runs.length - 1)]
+      const ten = runs.length > 1 ? { states: runs.map((r) => at(r, r.dur)) } : null
+      frame = { title: 'Your design', live: true, treeClock: Infinity, runs, run, now: at(run, clock), clock, ten, fallback }
     }
   } else {
     const rs = s.recordings?.[s.player.set]
     if (rs?.runs.length) {
       const runs = rs.runs.map((r) => prep(r.events, r.draw))
       const run = runs[Math.min(s.player.run, runs.length - 1)]
-      frame = { title: rs.name, live: false, runs, run, now: at(run, clock), clock, ten: s.player.mode === '10' ? { states: runs.map((r) => at(r, clock)) } : null, fallback }
+      frame = { title: rs.name, live: false, treeClock: clock, runs, run, now: at(run, clock), clock, ten: s.player.mode === '10' ? { states: runs.map((r) => at(r, clock)) } : null, fallback }
     }
   }
   memo = { key, frame }
   return frame
 }
 
-export const maxDur = (f: Frame | null, mode: '1' | '10') => (!f ? 0 : mode === '10' ? Math.max(...f.runs.map((r) => r.dur)) : f.run.dur)
+export const maxDur = (f: Frame | null, mode: '1' | '10') => (!f ? 0 : mode === '10' && !f.live ? Math.max(...f.runs.map((r) => r.dur)) : f.run.dur)
+
+/** A run's dot: right, wrong, or (with no check) answered or not. */
+export const dotClass = (r: Run, done: boolean) =>
+  !done ? '' : r.end.passed === true ? 'good' : r.end.passed === false ? 'bad' : r.end.stop_reason === 'answered' ? 'answered' : r.end.stop_reason === 'error' ? 'broke' : 'bad'
 
 export const fmtTok = (n: number | null | undefined) => (n == null ? '–' : n.toLocaleString('en-US'))

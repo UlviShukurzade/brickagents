@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 
-from . import db
+from . import db, providers
 from .graph import compile_plan
 from .recorder import Cached
 from .runtime.runner import Runner
@@ -29,15 +29,29 @@ def design_hash(graph: dict) -> str:
     return hashlib.sha256(json.dumps([nodes, edges], sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+# How many runs go at once. A model on this computer shares one GPU (and 16 GB of memory),
+# so two at a time; a hosted model can take more.
+_SLOTS = {"local": threading.Semaphore(2), "cloud": threading.Semaphore(4), "test": threading.Semaphore(4)}
+
+
+def slots_for(graph: dict) -> threading.Semaphore:
+    if providers.override is not None:
+        return _SLOTS["test"]
+    kind = next((n.get("params", {}).get("provider", "lmstudio") for n in graph.get("nodes", []) if n.get("type") == "Model"),
+                "lmstudio")
+    return _SLOTS["local" if kind in ("lmstudio", "ollama") else "cloud"]
+
+
 class Job:
-    def __init__(self, project_id: str | None, graph: dict, task: str | None, draw: int, dry_run: bool, use_cache: bool):
+    def __init__(self, project_id: str | None, graph: dict, task: str | None, draw: int, dry_run: bool, use_cache: bool,
+                 expect: dict | None = None):
         self.id = uuid.uuid4().hex[:12]
         self.project_id, self.graph, self.task = project_id, graph, task
-        self.draw, self.dry_run, self.use_cache = draw, dry_run, use_cache
+        self.draw, self.dry_run, self.use_cache, self.expect = draw, dry_run, use_cache, expect
         self.design = design_hash(graph)
         self.events: list[dict] = []
         self.partial: dict | None = None
-        self.status = "running"
+        self.status = "queued"
         self.waiting: str | None = None
         self.lock = threading.Lock()
         self.stop_flag = threading.Event()
@@ -76,18 +90,29 @@ class Job:
 
     def run(self) -> None:
         stop_reason, turns = "error", 0
+        slots = slots_for(self.graph)
+        while not slots.acquire(timeout=0.2):          # wait for a free place in the queue
+            if self.stop_flag.is_set():
+                with self.lock:
+                    self.status = "done"
+                db.finish_run(self.id, "done", "stopped", 0)
+                return
+        self.t0 = time.monotonic()                      # its clock starts when it really starts
+        self.status = "running"
         try:
             def wrap(p):
                 self.cached = Cached(p, self.draw, self.use_cache)
                 return self.cached
             runner = Runner(self.graph, emit=self.emit, task=self.task, draw=self.draw, dry_run=self.dry_run,
-                            ask_human=self.ask_human, stopped=self.stop_flag.is_set, partial=self.on_partial, wrap=wrap)
+                            ask_human=self.ask_human, stopped=self.stop_flag.is_set, partial=self.on_partial, wrap=wrap,
+                            expect=self.expect)
             end = runner.run()
             stop_reason, turns = end.get("stop_reason"), end.get("turns", 0)
         except Exception as e:  # noqa: BLE001 - a run that breaks must still end, and say why
             self.emit("error", message=f"The run broke: {type(e).__name__}: {e}")
             self.emit("run_finished", stop_reason="error", answer=None, passed=None, reasons=[], turns=turns)
         finally:
+            slots.release()
             with self.lock:
                 self.partial, self.status = None, "done"
             db.finish_run(self.id, "done", stop_reason, turns)
@@ -96,31 +121,62 @@ class Job:
         with self.lock:
             return {"id": self.id, "status": self.status, "waiting": self.waiting, "draw": self.draw,
                     "events": self.events[since:], "partial": dict(self.partial) if self.partial else None,
-                    "now": round(time.monotonic() - self.t0, 3)}
+                    "now": round(time.monotonic() - self.t0, 3) if self.status != "queued" else 0}
+
+
+class Batch:
+    """Several runs of the same design: draws offset+1 … offset+n."""
+
+    def __init__(self, jobs: list[Job], offset: int):
+        self.id = uuid.uuid4().hex[:12]
+        self.jobs, self.offset = jobs, offset
+
+    def state(self, cursors: list[int]) -> dict:
+        runs = [j.state(cursors[i] if i < len(cursors) else 0) for i, j in enumerate(self.jobs)]
+        statuses = {r["status"] for r in runs}
+        status = "waiting" if "waiting" in statuses else "done" if statuses == {"done"} else "running"
+        return {"id": self.id, "status": status, "offset": self.offset, "runs": runs}
 
 
 class JobManager:
-    def __init__(self, keep: int = 24):
+    def __init__(self, keep: int = 64):
         self.jobs: OrderedDict[str, Job] = OrderedDict()
+        self.batches: OrderedDict[str, Batch] = OrderedDict()
         self.keep = keep
         self.lock = threading.Lock()
         db.mark_interrupted()
 
+    def start_batch(self, graph: dict, *, n: int = 10, project_id: str | None = None, dry_run: bool = True,
+                    fresh: bool = False, expect: dict | None = None) -> Batch:
+        """n runs of a design. The same draws as last time unless fresh, so an unchanged design replays from the
+        recording (no model calls) and a changed one only pays for what changed."""
+        compile_plan(graph)
+        n = max(1, min(20, int(n)))
+        offset = db.next_draw(design_hash(graph)) - 1 if fresh else 0
+        jobs = [self.start(graph, project_id=project_id, dry_run=dry_run, use_cache=True, draw=offset + i + 1,
+                           expect=expect) for i in range(n)]
+        batch = Batch(jobs, offset)
+        with self.lock:
+            self.batches[batch.id] = batch
+            while len(self.batches) > 8:
+                self.batches.popitem(last=False)
+        return batch
+
+    def batch(self, batch_id: str) -> Batch | None:
+        return self.batches.get(batch_id)
+
     def start(self, graph: dict, *, project_id: str | None = None, task: str | None = None, dry_run: bool = True,
-              use_cache: bool = False, draw: int | None = None) -> Job:
+              use_cache: bool = False, draw: int | None = None, expect: dict | None = None) -> Job:
         compile_plan(graph)                       # raises CompileError with a plain-word reason
         design = design_hash(graph)
-        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache)
+        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache, expect)
         model = next((n["params"] for n in graph["nodes"] if n["type"] == "Model"), {})
         db.add_run({"id": job.id, "project_id": project_id, "design": design, "draw": job.draw,
                     "model": model.get("model"), "provider": model.get("provider"), "task": task or "",
                     "dry_run": dry_run})
         with self.lock:
             self.jobs[job.id] = job
-            while len(self.jobs) > self.keep:
-                old_id, old = next(iter(self.jobs.items()))
-                if old.status != "done":
-                    break
+            for old_id in [k for k, j in self.jobs.items() if j.status == "done"][: max(0, len(self.jobs) - self.keep)]:
                 self.jobs.pop(old_id)
         threading.Thread(target=job.run, daemon=True, name=f"run-{job.id}").start()
         return job

@@ -42,9 +42,10 @@ export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 export type NodeReport = { error: string | null; warning: string | null }
 export type Analysis = { ok: boolean; issues: string[]; nodes: Record<string, NodeReport>; edges_bad: string[] }
 
-export type Template = { id: string; name: string; subtitle: string; description: string; graph: Graph; recorded: string[] }
+export type Checks = { task: string; expect: Record<string, string[]>; words: string }
+export type Template = { id: string; name: string; subtitle: string; description: string; graph: Graph; recorded: string[]; checks: Checks }
 
-export type Project = { id: string; name: string; template: string | null; graph: Graph; created?: number; updated?: number }
+export type Project = { id: string; name: string; template: string | null; graph: Graph; checks?: Checks; created?: number; updated?: number }
 export type ProjectSummary = { id: string; name: string; updated: number; template: string | null }
 
 export type RecordedRun = { draw: number; events: RunEvent[] }
@@ -62,7 +63,8 @@ export type SystemInfo = { name: string; version: string }
 
 export type Availability = Record<string, { ok: boolean; models: string[]; help?: string }>
 export type LivePartial = { brick: string | null; turn: number; text: string; thinking: string }
-export type RunState = { id: string; status: 'running' | 'waiting' | 'done'; waiting: string | null; draw: number; events: RunEvent[]; partial: LivePartial | null; now: number | null }
+export type RunState = { id: string; status: 'queued' | 'running' | 'waiting' | 'done'; waiting: string | null; draw: number; events: RunEvent[]; partial: LivePartial | null; now: number | null }
+export type BatchState = { id: string; status: 'running' | 'waiting' | 'done'; offset: number; runs: RunState[] }
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -99,4 +101,9 @@ export const api = {
   runState: (id: string, since: number) => req<RunState>('GET', `/api/runs/${id}?since=${since}`),
   stopRun: (id: string) => req<{ ok: boolean }>('POST', `/api/runs/${id}/stop`),
   answerRun: (id: string, approve: boolean) => req<{ ok: boolean }>('POST', `/api/runs/${id}/answer`, { approve }),
+  startBatch: (body: { graph: Graph; project_id?: string; n: number; dry_run: boolean; fresh: boolean; checks?: Checks | null }) =>
+    req<{ id: string; offset: number; runs: { id: string; draw: number }[] }>('POST', '/api/batches', body),
+  batchState: (id: string, cursors: number[]) => req<BatchState>('GET', `/api/batches/${id}?since=${cursors.join(',')}`),
+  stopBatch: (id: string) => req<{ ok: boolean }>('POST', `/api/batches/${id}/stop`),
+  answerBatch: (id: string, approve: boolean) => req<{ answered: number }>('POST', `/api/batches/${id}/answer`, { approve }),
 }
