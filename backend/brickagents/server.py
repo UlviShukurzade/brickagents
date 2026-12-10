@@ -10,11 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, db, store
+from . import __version__, db, store, testing
 from .bricks import catalog
 from .graph import CompileError, analyze
 from .experiments import experiments, sentences
-from .jobs import manager
+from .jobs import design_hash, manager
 from .runtime.fork import ForkError, apply_edits, label, state_before
 from .providers import available
 from .templates import checks_for, get_template, graph_for, list_templates, recordings
@@ -51,7 +51,7 @@ def template_recordings(tid: str) -> list[dict]:
 
 @app.post("/api/analyze")
 def post_analyze(graph: dict = Body(...)) -> dict:
-    return analyze(graph).to_json()
+    return {**analyze(graph).to_json(), "design": design_hash(graph)}
 
 
 # ---------------------------------------------------------------- models and runs
@@ -253,7 +253,10 @@ def create_project(body: dict = Body(...)) -> dict:
         t = get_template(tid)
         if not t:
             bad("No such template.", 404)
-        return store.save_project({"name": t["name"], "template": tid, "graph": graph_for(t), "checks": checks_for(t)})
+        # a template comes with one test already: its own task and its own check
+        first = testing.clean_test({"name": t["task"], "task": t["task"], "checks": t["expect"]})
+        return store.save_project({"name": t["name"], "template": tid, "graph": graph_for(t), "checks": checks_for(t),
+                                   "tests": [first]})
     graph = body.get("graph") or {"nodes": [], "edges": []}
     return store.save_project({"name": str(body.get("name") or "Untitled agent"), "template": None, "graph": graph})
 
@@ -265,11 +268,92 @@ def get_project(pid: str) -> dict:
 
 @app.put("/api/projects/{pid}")
 def put_project(pid: str, body: dict = Body(...)) -> dict:
-    old = store.get_project(pid)
-    if not old:
+    # only the name and the design come from the editor; tests and their results are changed by their own routes
+    done = store.update_project(pid, lambda p: p.update({k: body[k] for k in ("name", "graph") if k in body}))
+    if not done:
         bad("No such project.", 404)
-    keep = {k: old[k] for k in ("id", "created", "template", "checks") if k in old}
-    return store.save_project({**old, **{k: body[k] for k in ("name", "graph") if k in body}, **keep})
+    return done[0]
+
+
+# ---------------------------------------------------------------- tests (the Test tab)
+def _project(pid: str) -> dict:
+    return store.get_project(pid) or bad("No such project.", 404)
+
+
+@app.post("/api/projects/{pid}/tests")
+def add_test(pid: str, body: dict = Body(...)) -> dict:
+    """Save a task and its checks as a test: {name?, task, checks: {contains_any, exact, must_call, must_not_call, max_turns}}."""
+    _project(pid)
+    try:
+        test = testing.clean_test(body)
+    except ValueError as e:
+        bad(str(e))
+    store.update_project(pid, lambda p: p.update(tests=[*p.get("tests", []), test]))
+    return test
+
+
+@app.put("/api/projects/{pid}/tests/{tid}")
+def edit_test(pid: str, tid: str, body: dict = Body(...)) -> dict:
+    old = next((t for t in _project(pid).get("tests", []) if t["id"] == tid), None) or bad("No such test.", 404)
+    try:
+        test = testing.clean_test({**old, **body}, old)
+    except ValueError as e:
+        bad(str(e))
+
+    def change(p):
+        p["tests"] = [test if t["id"] == tid else t for t in p.get("tests", [])]
+        if (test["task"], test["checks"]) != (old["task"], old["checks"]):
+            p.get("results", {}).pop(tid, None)      # its old results were for the old task or checks; a new name keeps them
+    store.update_project(pid, change)
+    return test
+
+
+@app.delete("/api/projects/{pid}/tests/{tid}")
+def delete_test(pid: str, tid: str) -> dict:
+    def change(p):
+        p["tests"] = [t for t in p.get("tests", []) if t["id"] != tid]
+        p.get("results", {}).pop(tid, None)
+    store.update_project(pid, change) or bad("No such project.", 404)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/tests/run")
+def run_tests(pid: str, body: dict = Body(...)) -> dict:
+    """Run every test (or only: [ids]) n times on the design: {graph, n?, dry_run?, fresh?, only?}."""
+    project = _project(pid)
+    graph = body.get("graph") or bad("Send the design to run.")
+    tests = [t for t in project.get("tests", []) if not body.get("only") or t["id"] in body["only"]]
+    if not tests:
+        bad("There are no tests to run yet.")
+
+    def save(results: list[dict]) -> None:
+        # only tests that still exist, unchanged since the run started (a changed test's old results don't count)
+        def change(p):
+            now = {t["id"]: t for t in p.get("tests", [])}
+            ran = {t["id"]: t for t in tests}
+            keep = {r["test"]: r for r in results if r["test"] in now and now[r["test"]]["checks"] == ran[r["test"]]["checks"]
+                    and now[r["test"]]["task"] == ran[r["test"]]["task"]}
+            p["results"] = {**p.get("results", {}), **keep}
+        store.update_project(pid, change)
+
+    try:
+        suite = manager.start_suite(graph, tests, n=body.get("n", 10), project_id=pid,
+                                    dry_run=bool(body.get("dry_run", True)), fresh=bool(body.get("fresh")), on_done=save)
+    except CompileError as e:
+        bad(f"Can't run this design yet: {e}")
+    return suite.state()
+
+
+@app.get("/api/suites/{suite_id}")
+def suite_state(suite_id: str) -> dict:
+    suite = manager.suite(suite_id) or bad("No such test run.", 404)
+    return suite.state()
+
+
+@app.post("/api/suites/{suite_id}/stop")
+def stop_suite(suite_id: str) -> dict:
+    suite = manager.suite(suite_id) or bad("No such test run.", 404)
+    return {"ok": True, "stopped": suite.stop()}     # False: it had already finished, and its results stand
 
 
 @app.delete("/api/projects/{pid}")

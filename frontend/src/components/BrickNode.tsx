@@ -8,8 +8,8 @@ const SIDE = { top: Position.Top, bottom: Position.Bottom, left: Position.Left, 
 
 /** Where a port sits along its side, so several on one side don't overlap. */
 function portStyle(p: PortSpec, i: number, n: number, kind: string): React.CSSProperties {
-  if (kind === 'Model' && p.id === 'tools') return { top: '30%' }
-  if (kind === 'Tool' && p.id === 'in') return { top: '35%' }
+  if ((kind === 'Model' || kind === 'Specialist') && p.id === 'tools') return { top: '30%' }
+  if ((kind === 'Tool' && p.id === 'in') || (kind === 'Specialist' && p.id === 'asked')) return { top: '35%' }
   if (n <= 1) return {}
   const pct = `${((i + 1) / (n + 1)) * 100}%`
   return p.side === 'top' || p.side === 'bottom' ? { left: pct } : { top: pct }
@@ -164,6 +164,13 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
       const ms = lastModelOf(f, id)
       if (ms) badge = `turn ${ms.turn} of max ${run.maxTurns}`
     }
+    if (data.kind === 'Specialist') {
+      // how often it was asked: once per call, each a fresh start
+      const k = mine(f, id).filter((s) => s.kind === 'tool').length
+      const ms = lastModelOf(f, id)
+      if (ms && !now.done && now.active?.brick === id) badge = `turn ${ms.turn} of max ${run.maxTurns}`
+      else if (k) badge = `asked ×${k}`
+    }
     if (data.kind === 'Tool') {
       if (f.ten) {
         const k = f.runs.filter((_, i) => f.ten!.states[i].past.some((s) => s.kind === 'tool' && (s.brick ?? f.fallback.tools[s.call.name]) === id)).length
@@ -201,8 +208,11 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
           />
         )
       })}
-      {data.kind === 'Model' && (
+      {(data.kind === 'Model' || data.kind === 'Specialist') && (
         <Handle id="ret" type="target" position={Position.Right} className="handle hidden-port" style={{ top: '78%' }} isConnectable={false} />
+      )}
+      {data.kind === 'Specialist' && (
+        <Handle id="retout" type="source" position={Position.Left} className="handle hidden-port" style={{ top: '78%' }} isConnectable={false} />
       )}
       {data.kind === 'Tool' && (
         <Handle id="ret" type="source" position={Position.Left} className="handle hidden-port" style={{ top: '78%' }} isConnectable={false} />
@@ -222,6 +232,15 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
           <>
             <div className="b-title">{String(p.model || 'Choose a model')}</div>
             {f && lastModelOf(f, id) ? <ModelLive f={f} id={id} /> : <div className="b-sub clamp2">{String(p.instructions || summary('Model', p))}</div>}
+          </>
+        )}
+        {data.kind === 'Specialist' && (
+          <>
+            <div className="b-title mono">{toolName || 'unnamed'}</div>
+            <div className="b-model">
+              a model of its own · <span className="mono">{String(p.model || 'choose one')}</span>
+            </div>
+            {f && lastModelOf(f, id) ? <ModelLive f={f} id={id} /> : <div className="b-sub clamp2">{String(p.description || 'Nothing yet about what it’s good at')}</div>}
           </>
         )}
         {data.kind === 'Tool' && (

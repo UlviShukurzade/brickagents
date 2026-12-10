@@ -130,6 +130,12 @@ def analyze(graph: dict) -> Analysis:
         if not d.out.get((nid, "next")):
             err(nid, "Connect the Task to a Model, so the run has somewhere to start.")
 
+    def same_names(nid):
+        names = [d.params[t].get("name") for t in d.out.get((nid, "tools"), [])]
+        dup = next((x for x in names if names.count(x) > 1), None)
+        if dup:
+            err(nid, f"Two of its tools are both called {dup}. The model couldn't tell them apart.")
+
     for nid in models:
         p = d.params[nid]
         if not str(p.get("model", "")).strip():
@@ -142,12 +148,27 @@ def analyze(graph: dict) -> Analysis:
             warn(nid, "Nothing leads here from the Task, so it never runs.")
         if len(d.into.get((nid, "memory"), [])) > 1:
             err(nid, "One Memory per model: it can only be sent one history.")
-        names = [d.params[t].get("name") for t in d.out.get((nid, "tools"), [])]
-        dup = next((x for x in names if names.count(x) > 1), None)
-        if dup:
-            err(nid, f"Two of its tools are both called {dup}. The model couldn't tell them apart.")
+        same_names(nid)
         if not str(p.get("instructions", "")).strip():
             warn(nid, "No instructions: it only gets the task.")
+
+    # a specialist starts when a model asks it, and answers that model
+    asks = lambda nid: [t for t in d.out.get((nid, "tools"), []) if d.nodes[t].get("type") == "Specialist"]  # noqa: E731
+    for nid in d.of("Specialist"):
+        p = d.params[nid]
+        if not NAME_OK.match(str(p.get("name", ""))):
+            err(nid, "Give it a name to be asked by (letters, digits and _ only), like weather_expert.")
+        if not str(p.get("model", "")).strip():
+            err(nid, "Choose which model runs here.")
+        if nid in d.reach(asks(nid), asks):
+            err(nid, "These specialists ask each other in a circle, so a run could never end.")
+        same_names(nid)
+        if not d.into.get((nid, "asked")):
+            warn(nid, "No model asks it, so it never runs. Connect a Model's tools port to it.")
+        elif not str(p.get("description", "")).strip():
+            warn(nid, "Nothing under “What it's good at”. The model that asks it only knows it from that.")
+        elif not str(p.get("instructions", "")).strip():
+            warn(nid, "No instructions: it only gets the request.")
 
     called = {t for (s, port), ts in d.out.items() if port == "tools" for t in ts}
     for nid in d.of("Tool"):
@@ -213,8 +234,8 @@ def compile_plan(graph: dict) -> dict:
         entry = {"type": n["type"], "params": d.params[nid]}
         if n["type"] == "Task":
             entry["next"] = d.out[(nid, "next")][0]
-        if n["type"] == "Model":
-            entry["answer"] = d.out[(nid, "answer")][0]
+        if n["type"] in ("Model", "Specialist"):
+            entry["answer"] = (d.out.get((nid, "answer")) or [None])[0]
             entry["tools"] = d.out.get((nid, "tools"), [])
             entry["memory"] = (d.into.get((nid, "memory")) or [None])[0]
         if n["type"] == "Router":

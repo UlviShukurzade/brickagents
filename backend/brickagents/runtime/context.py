@@ -28,9 +28,9 @@ def _args_text(args) -> str:
     return ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
 
 
-def _part(m: dict, first: bool) -> dict:
+def _part(m: dict, first: bool, opening: str = "Task") -> dict:
     if m["role"] == "user":
-        return {"kind": "task" if first else "user", "label": "Task" if first else "Message", "text": m["content"]}
+        return {"kind": "task" if first else "user", "label": opening if first else "Message", "text": m["content"]}
     if m["role"] == "assistant":
         calls = "; ".join(f"{c['name']}({_args_text(c['arguments'])})" for c in m.get("tool_calls") or [])
         text = " ".join(x for x in [m.get("content") or "", f"→ {calls}" if calls else ""] if x)
@@ -65,8 +65,10 @@ def keep(history: list[dict], memory: dict | None, budget: int | None = None) ->
     return kept, history[: len(history) - len(kept)]
 
 
-def build(instructions: str, tools: list[dict], history: list[dict], memory: dict | None, limit: int = 8192):
-    """Returns (messages to send, parts as sent, parts that were cut)."""
+def build(instructions: str, tools: list[dict], history: list[dict], memory: dict | None, limit: int = 8192,
+          opening: str = "Task"):
+    """Returns (messages to send, parts as sent, parts that were cut). opening: what the first message is called
+    (a specialist's first message is the request it was asked, not the task)."""
     budget = limit - REPLY_ROOM - est_tokens(instructions) - (est_tokens(json.dumps(tools)) if tools else 0)
     kept, cut = keep(history, memory, max(0, budget))
     messages = [{"role": "system", "content": instructions}, *kept]
@@ -76,7 +78,7 @@ def build(instructions: str, tools: list[dict], history: list[dict], memory: dic
                       "tokens": est_tokens(json.dumps(tools))})
     first_kept = bool(kept) and kept[0] is history[0]
     for i, m in enumerate(kept):
-        p = _part(m, first=(i == 0 and first_kept))
+        p = _part(m, first=(i == 0 and first_kept), opening=opening)
         parts.append({**p, "tokens": est_tokens(p["text"])})
     cut_parts = []
     for i, m in enumerate(cut):

@@ -53,7 +53,7 @@ def apply_change(graph: dict, state: dict, change: dict) -> tuple[dict, dict, st
         raise ForkError("The model that took that turn isn't in this design any more.")
     kind = change.get("kind")
     tool_ids = {e["target"] for e in g["edges"] if e["source"] == mid and e.get("sourceHandle") == "tools"}
-    tools = {n["params"].get("name"): n for n in g["nodes"] if n["id"] in tool_ids}
+    tools = {n["params"].get("name"): n for n in g["nodes"] if n["id"] in tool_ids}       # tools and specialists
     if kind == "sentence":
         sents = sentences(model["params"].get("instructions", ""))
         i = int(change.get("index", -1))
@@ -66,12 +66,13 @@ def apply_change(graph: dict, state: dict, change: dict) -> tuple[dict, dict, st
         name = change.get("tool")
         if name not in tools:
             raise ForkError(f"This model has no tool called {name}.")
+        specialist = tools[name]["type"] == "Specialist"
         if kind == "tool_description":
             tools[name]["params"]["description"] = ""
             return g, st, f"with {name}'s description switched off"
         g["nodes"] = [n for n in g["nodes"] if n["id"] != tools[name]["id"]]
         g["edges"] = [e for e in g["edges"] if tools[name]["id"] not in (e["source"], e["target"])]
-        return g, st, f"without the {name} tool"
+        return g, st, f"without the specialist {name}" if specialist else f"without the {name} tool"
     if kind == "message":
         hist = st["histories"].get(mid, [])
         i = int(change.get("index", -1))

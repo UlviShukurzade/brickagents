@@ -114,5 +114,6 @@ def test_compile_plan():
 
 def test_catalog_has_every_kind_with_ports():
     kinds = {k["type"]: k for k in catalog()["kinds"]}
-    assert list(kinds) == ["Task", "Model", "Tool", "Memory", "Router", "HumanCheck", "Stop"]
+    assert list(kinds) == ["Task", "Model", "Tool", "Specialist", "Memory", "Router", "HumanCheck", "Stop"]
     assert {p["id"] for p in kinds["Model"]["ports"]} == {"in", "memory", "tools", "answer"}
+    assert {p["id"] for p in kinds["Specialist"]["ports"]} == {"asked", "tools"}

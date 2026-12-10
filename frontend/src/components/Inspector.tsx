@@ -122,15 +122,16 @@ function NodeInspector({ node }: { node: BrickNode }) {
   const spec = useStore((s) => s.kinds[node.data.kind])
   const report = useStore((s) => s.analysis?.nodes[node.id])
   const x = EXPLAIN[node.data.kind]
+  const specialist = node.data.kind === 'Specialist'
   const p = { ...defaults(spec), ...node.data.params }
   const shown = spec?.params.filter((ps) => !ps.show_if || Object.entries(ps.show_if).every(([k, vals]) => vals.includes(String(p[k])))) ?? []
-  const title =
-    node.data.kind === 'Tool' ? String(p.name || 'Tool') : node.data.kind === 'Model' ? String(p.model || 'Model') : (spec?.label ?? node.data.kind)
+  const named = node.data.kind === 'Tool' || specialist // tools and specialists go by the name they're asked by
+  const title = named ? String(p.name || spec?.label) : node.data.kind === 'Model' ? String(p.model || 'Model') : (spec?.label ?? node.data.kind)
   return (
     <div className="inspector-inner" style={{ ['--c' as string]: spec?.color }}>
       <div className="insp-head">
         <div className="insp-cat">{spec?.label}</div>
-        <h3 className={node.data.kind === 'Tool' ? 'mono' : ''}>{title}</h3>
+        <h3 className={named ? 'mono' : ''}>{title}</h3>
       </div>
       {report?.error && <div className="callout error">{report.error}</div>}
       {report?.warning && <div className="callout warn">{report.warning}</div>}
@@ -145,6 +146,14 @@ function NodeInspector({ node }: { node: BrickNode }) {
           )}
           <div className="look">{x.look}</div>
         </div>
+      )}
+      {specialist && (
+        <>
+          <div className="section-title">What the asking model is told about it</div>
+          <div className="didbox">
+            {String(p.name || '…')}(request): {String(p.description || '(no description)')}
+          </div>
+        </>
       )}
       {node.data.kind === 'Tool' && (
         <>
@@ -292,6 +301,11 @@ function TurnView({ turn }: { turn: number }) {
       <p className="insp-text small muted">
         Everything below went to the model in one go. It knows nothing else: no memory of earlier turns except what is written here.
       </p>
+      {seg.sent.asked && (
+        <div className="look">
+          A specialist, asked by another model. It starts fresh: all it knows is what it was asked, “{seg.sent.asked}”.
+        </div>
+      )}
       <div>
         <div className="limitbar">
           <span style={{ width: `${Math.max(0.6, pct)}%` }} />
@@ -302,7 +316,7 @@ function TurnView({ turn }: { turn: number }) {
         </div>
         {estOff != null && Math.abs(estOff) > 5 && (
           <div className="small muted">
-            Our own estimate was {Math.abs(estOff).toFixed(0)}% {estOff > 0 ? 'high' : 'low'}, so the bar uses the model's own count of {fmtTok(f.prompt_tokens)}.
+            Our own estimate was {Math.abs(estOff).toFixed(0)}% {estOff > 0 ? 'high' : 'low'}{estOff < 0 ? ': the model wraps everything in its own chat format, which adds markers of its own' : ''}. The bar uses the model's own count, {fmtTok(f.prompt_tokens)}.
           </div>
         )}
         <div className="cbar big">
@@ -327,8 +341,13 @@ function TurnView({ turn }: { turn: number }) {
           </div>
         ))}
       </div>
-      {!seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
-      {!seg.pending && (frame.run.finished || !frame.live) && <WhyHere turn={turn} brick={segBrick(frame, seg)} instructions={seg.sent.parts.find((x) => x.kind === 'instructions')?.text ?? ''} />}
+      {seg.parent && (
+        <div className="look">
+          This turn is inside a specialist, which another model asked. Running again or changing one thing from here isn't possible yet: pick a turn of the model that asked it.
+        </div>
+      )}
+      {!seg.parent && !seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
+      {!seg.parent && !seg.pending && (frame.run.finished || !frame.live) && <WhyHere turn={turn} brick={segBrick(frame, seg)} instructions={seg.sent.parts.find((x) => x.kind === 'instructions')?.text ?? ''} />}
       {cut.length > 0 && (
         <>
           <div className="section-title">Cut by Memory: not sent</div>

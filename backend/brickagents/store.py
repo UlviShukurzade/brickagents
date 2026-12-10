@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 DATA_DIR = Path(os.environ.get("BRICKAGENTS_DATA", Path(__file__).resolve().parents[2] / "data"))
 PROJECTS = DATA_DIR / "projects"
 PROJECTS.mkdir(parents=True, exist_ok=True)
+_lock = threading.RLock()                     # one change to the project files at a time
 
 
 def new_id() -> str:
@@ -18,7 +20,7 @@ def new_id() -> str:
 
 
 def write_json(path: Path, data) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_suffix(f"{path.suffix}.{uuid.uuid4().hex[:8]}.tmp")      # its own: two writes never share one
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False))
     tmp.replace(path)
 
@@ -46,6 +48,11 @@ def get_project(pid: str) -> dict | None:
 
 
 def save_project(project: dict) -> dict:
+    with _lock:
+        return _save(project)
+
+
+def _save(project: dict) -> dict:
     project.setdefault("id", new_id())
     if not str(project["id"]).isalnum():
         raise ValueError("bad project id")
@@ -55,6 +62,19 @@ def save_project(project: dict) -> dict:
     return project
 
 
+def update_project(pid: str, change) -> tuple[dict, object] | None:
+    """Read a project, change it and save it in one go. The editor's autosave, a new test and a finished
+    test run can land at the same moment; without this, one would silently undo the other.
+    change(project) edits the project in place and may return a value. Returns (saved project, that value)."""
+    with _lock:
+        project = get_project(pid)
+        if project is None:
+            return None
+        value = change(project)
+        return save_project(project), value
+
+
 def delete_project(pid: str) -> None:
     if pid.isalnum():
-        (PROJECTS / f"{pid}.json").unlink(missing_ok=True)
+        with _lock:                                  # a change already on its way can't write it back afterwards
+            (PROJECTS / f"{pid}.json").unlink(missing_ok=True)

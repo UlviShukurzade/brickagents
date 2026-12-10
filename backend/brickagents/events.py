@@ -20,6 +20,8 @@ class _Event(BaseModel):
     seq: int
     t: float
     brick: str | None = None        # the brick this step belongs to (older recordings don't say)
+    thread: str | None = None       # whose history it belongs to: a model's own, or one call of a specialist ("b#2")
+    parent: str | None = None       # inside a specialist: the tool call that asked it
 
 
 class RunStarted(_Event):
@@ -59,6 +61,7 @@ class Sent(_Event):
     turn: int
     parts: list[Part]
     cut: list[Part] = []            # history that Memory cut: the model doesn't see it
+    asked: str | None = None        # a specialist's first turn: what it was asked
     limit: int
     est_tokens: int = 0
 

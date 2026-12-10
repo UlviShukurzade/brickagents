@@ -40,12 +40,49 @@ export type GraphEdge = { id?: string; source: string; sourceHandle: string; tar
 export type Graph = { nodes: GraphNode[]; edges: GraphEdge[] }
 
 export type NodeReport = { error: string | null; warning: string | null }
-export type Analysis = { ok: boolean; issues: string[]; nodes: Record<string, NodeReport>; edges_bad: string[] }
+// design: a fingerprint of the design (bricks, settings, wires; not where they sit), to tell whether test results are for it
+export type Analysis = { ok: boolean; issues: string[]; nodes: Record<string, NodeReport>; edges_bad: string[]; design?: string }
 
 export type Checks = { task: string; expect: Record<string, string[]>; words: string }
 export type Template = { id: string; name: string; subtitle: string; description: string; graph: Graph; recorded: string[]; checks: Checks }
 
-export type Project = { id: string; name: string; template: string | null; graph: Graph; checks?: Checks; created?: number; updated?: number }
+export type Project = {
+  id: string
+  name: string
+  template: string | null
+  graph: Graph
+  checks?: Checks
+  tests?: Test[]
+  results?: Record<string, TestResult>
+  created?: number
+  updated?: number
+}
+
+/** A test: a task, and what a right run looks like. Only the checks that say something are kept. */
+export type TestChecks = { contains_any?: string[]; exact?: string; must_call?: string[]; must_not_call?: string[]; max_turns?: number | null }
+export type Test = { id: string; name: string; task: string; checks: TestChecks; created?: number }
+export type FailGroup = 'broke' | 'looped' | 'limit' | 'wrong_tool' | 'bad_input' | 'no_tool' | 'wrong_answer'
+/** One try of a test: passed is null while it runs, and when it broke or was stopped. turn: where it went wrong. */
+export type TestTry = {
+  run_id: string
+  draw: number
+  status: 'queued' | 'running' | 'waiting' | 'done'
+  passed: boolean | null
+  group: FailGroup | null
+  turn: number | null
+  why: string
+}
+export type TestResult = {
+  test: string
+  design: string
+  at: number
+  runs: TestTry[]
+  passed: number
+  judged: number
+  flaky: boolean
+  groups: { group: FailGroup; label: string; count: number }[]
+}
+export type SuiteState = { id: string; status: 'running' | 'done'; stopped?: boolean; design: string; tests: TestResult[] }
 export type ProjectSummary = { id: string; name: string; updated: number; template: string | null }
 
 export type RecordedRun = { draw: number; events: RunEvent[] }
@@ -105,6 +142,13 @@ export const api = {
   createProject: (body: { template?: string; name?: string; graph?: Graph }) => req<Project>('POST', '/api/projects', body),
   saveProject: (p: Pick<Project, 'id' | 'name' | 'graph'>) => req<Project>('PUT', `/api/projects/${p.id}`, p),
   deleteProject: (id: string) => req<{ ok: boolean }>('DELETE', `/api/projects/${id}`),
+  addTest: (pid: string, t: Omit<Test, 'id'>) => req<Test>('POST', `/api/projects/${pid}/tests`, t),
+  editTest: (pid: string, t: Test) => req<Test>('PUT', `/api/projects/${pid}/tests/${t.id}`, t),
+  deleteTest: (pid: string, tid: string) => req<{ ok: boolean }>('DELETE', `/api/projects/${pid}/tests/${tid}`),
+  runTests: (pid: string, body: { graph: Graph; n: number; dry_run: boolean; fresh: boolean; only?: string[] }) =>
+    req<SuiteState>('POST', `/api/projects/${pid}/tests/run`, body),
+  suite: (id: string) => req<SuiteState>('GET', `/api/suites/${id}`),
+  stopSuite: (id: string) => req<{ ok: boolean }>('POST', `/api/suites/${id}/stop`),
   models: () => req<Availability>('GET', '/api/models'),
   startRun: (body: { graph: Graph; project_id?: string; dry_run: boolean }) => req<{ id: string; draw: number }>('POST', '/api/runs', body),
   runState: (id: string, since: number) => req<RunState>('GET', `/api/runs/${id}?since=${since}`),

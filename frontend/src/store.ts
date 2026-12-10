@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import type { Connection, Edge, EdgeChangeset, Node, NodeChangeset } from '@xyflow/react'
 import { addEdge } from '@xyflow/react'
-import { api, type Analysis, type Availability, type Catalog, type ForkSource, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SystemInfo } from './api'
+import { api, type Analysis, type Availability, type Catalog, type ForkSource, type Graph, type KindSpec, type LivePartial, type PortSpec, type Project, type RecordingSet, type SuiteState, type SystemInfo, type Test, type TestResult } from './api'
 import type { RunEvent } from './events'
 import { at, prep, type At, type Run, type Seg } from './player'
 export type { Run }
@@ -57,6 +57,8 @@ type State = {
   runCount: number // how many tries each press of Run starts
   pinned: { graph: Graph; at: number } | null // design A, to race against what you change
   raceA: Live | null // A's runs in a race (B's are `live`)
+  suite: SuiteState | null // the tests running now (or just finished)
+  testTry: { test: Test; result: TestResult } | null // a test's tries, opened on the Build tab (the one watched is the player's run)
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
@@ -86,10 +88,17 @@ type State = {
   pollLive: () => Promise<void>
   stopLive: () => Promise<void>
   answerLive: (approve: boolean) => Promise<void>
+  saveTest: (t: Omit<Test, 'id'> & { id?: string }) => Promise<boolean>
+  deleteTest: (id: string) => Promise<void>
+  runTests: (fresh: boolean, only?: string[]) => Promise<void>
+  pollSuite: () => Promise<void>
+  stopSuite: () => Promise<void>
+  openTry: (test: Test, result: TestResult, runId: string) => Promise<void>
 }
 
 let uid = 0
 let polling = false
+let suitePolling = false
 let lastEdit = { id: '', t: 0 }
 const newId = (prefix: string) => `${prefix.toLowerCase()}-${Date.now().toString(36).slice(-4)}${(uid++).toString(36)}`
 
@@ -146,7 +155,6 @@ export function portsOf(spec: KindSpec | undefined, params: Record<string, unkno
 
 // the loop laid out as a compass: Task above the Model, tools to its right, Memory to its left, Stop below
 const MODEL_GAP = 820
-const placeTool = (m: BrickNode, i: number, n: number) => ({ x: m.position.x + 400, y: n === 1 ? m.position.y + 20 : m.position.y - 110 + i * 230 })
 
 export const useStore = create<State>((set, get) => ({
   system: null,
@@ -171,6 +179,8 @@ export const useStore = create<State>((set, get) => ({
   runCount: 10,
   pinned: null,
   raceA: null,
+  suite: null,
+  testTry: null,
 
   init: async () => {
     const [system, catalog] = await Promise.all([api.system(), api.catalog()])
@@ -182,7 +192,7 @@ export const useStore = create<State>((set, get) => ({
   openProject: async (id) => {
     const project = await api.project(id)
     const { nodes, edges } = toFlow(project.graph)
-    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null, live: null, raceA: null, pinned: null, source: project.template ? 'recorded' : 'live' })
+    set({ project, nodes, edges, analysis: null, past: [], future: [], tab: 'build', recordings: null, player: freshPlayer, selTurn: null, live: null, raceA: null, pinned: null, source: project.template ? 'recorded' : 'live', suite: null, testTry: null })
     try {
       localStorage.setItem('brickagents:lastProject', id)
     } catch {
@@ -210,7 +220,10 @@ export const useStore = create<State>((set, get) => ({
   },
 
   onNodesChange: (changes) => {
-    if (changes.toArray().some((c) => c.type === 'remove')) get().checkpoint()
+    const all = changes.toArray()
+    // the dashed frames around specialists are drawn from the bricks, not stored: their own size changes change nothing
+    if (all.every((c) => 'id' in c && String(c.id).startsWith('frame-'))) return
+    if (all.some((c) => c.type === 'remove')) get().checkpoint()
     set({ nodes: changes.applyTo(get().nodes) })
   },
   onEdgesChange: (changes) => {
@@ -244,8 +257,11 @@ export const useStore = create<State>((set, get) => ({
     get().checkpoint()
     const id = newId(kind)
     const params = defaults(kinds[kind])
-    // clicked in the palette: put it where it belongs around the selected (or first) Model, and wire it up
-    const model = nodes.find((n) => n.selected && n.data.kind === 'Model') ?? nodes.find((n) => n.data.kind === 'Model')
+    // clicked in the palette: put it where it belongs around the selected (or first) Model, and wire it up.
+    // With a Specialist selected, a Tool or another Specialist goes to it instead: it becomes its own.
+    const toolish = kind === 'Tool' || kind === 'Specialist'
+    const picked = nodes.find((n) => n.selected && (n.data.kind === 'Model' || (toolish && n.data.kind === 'Specialist')))
+    const model = picked ?? nodes.find((n) => n.data.kind === 'Model')
     const wires: Edge[] = []
     const wire = (s: string, sh: string, t: string, th: string) => wires.push({ id: `e-${newId('w')}`, source: s, sourceHandle: sh, target: t, targetHandle: th })
     const free = (nid: string, handle: string, dir: 'source' | 'target') =>
@@ -253,11 +269,17 @@ export const useStore = create<State>((set, get) => ({
     let pos = position
     if (!pos && model) {
       const m = model.position
-      if (kind === 'Tool') {
+      if (kind === 'Tool' || kind === 'Specialist') {
+        // both sit to the right of the model, one under another, wired to its tools port
         const mine = edges.filter((e) => e.source === model.id && e.sourceHandle === 'tools').length
-        pos = { x: m.x + 400, y: m.y - 110 + mine * 230 }
-        params.name = `tool_${mine + 1}`
-        wire(model.id, 'tools', id, 'in')
+        // around a Model they fan out above and below it; a Specialist's own go down from its top, clear of its neighbours
+        pos = model.data.kind === 'Specialist' ? { x: m.x + 400, y: m.y + mine * 250 } : { x: m.x + 400, y: m.y - 110 + mine * 230 }
+        const taken = new Set(nodes.map((n) => String(n.data.params.name ?? '')))
+        const base = kind === 'Tool' ? 'tool' : 'expert'
+        let k = mine + 1
+        while (taken.has(`${base}_${k}`)) k++
+        params.name = `${base}_${k}`
+        wire(model.id, 'tools', id, kind === 'Tool' ? 'in' : 'asked')
       } else if (kind === 'Memory') {
         pos = { x: m.x - 300, y: m.y + 140 }
         if (free(model.id, 'memory', 'target')) wire(id, 'out', model.id, 'memory')
@@ -292,11 +314,34 @@ export const useStore = create<State>((set, get) => ({
     const out = (id: string, h: string) => edges.filter((e) => e.source === id && e.sourceHandle === h).map((e) => e.target)
     const into = (id: string, h: string) => edges.filter((e) => e.target === id && e.targetHandle === h).map((e) => e.source)
     const models = nodes.filter((n) => n.data.kind === 'Model').sort((a, b) => a.position.x - b.position.x)
-    models.forEach((m, i) => {
-      const mx = 280 + i * MODEL_GAP
+    const kindOf = (id: string) => nodes.find((n) => n.id === id)?.data.kind
+    // how many specialists deep it goes (its frame needs room for the frames inside it)
+    const depthOf = (id: string, path: string[] = []): number =>
+      kindOf(id) !== 'Specialist' ? 0 : 1 + Math.max(0, ...out(id, 'tools').filter((k) => !path.includes(k)).map((k) => depthOf(k, [...path, id])))
+    // a tool takes one row; a specialist takes the rows of its own tools, in a column to its right, plus room for its frame
+    const placed = new Set<string>()
+    const lay = (id: string, x: number, y: number): number => {
+      placed.add(id)
+      if (kindOf(id) !== 'Specialist') {
+        pos[id] ??= { x, y }
+        return 230
+      }
+      const d = depthOf(id)
+      const top = 52 + (d - 1) * 44
+      pos[id] ??= { x, y: y + top }
+      let h = 0
+      for (const k of out(id, 'tools')) if (!placed.has(k)) h += lay(k, x + 400, y + top + h)
+      return top + Math.max(240, h) + 22 + (d - 1) * 22 + 20
+    }
+    let column = 280
+    models.forEach((m) => {
+      const mx = column
       pos[m.id] = { x: mx, y: 190 }
       const tools = out(m.id, 'tools')
-      tools.forEach((t, j) => (pos[t] ??= placeTool({ ...m, position: pos[m.id] }, j, tools.length)))
+      let ty = tools.length === 1 ? 210 : 80
+      for (const t of tools) if (!pos[t]) ty += lay(t, mx + 400, ty)
+      // the next Model goes right of everything this one reaches (specialists' tools sit further out)
+      column = Math.max(mx + MODEL_GAP, ...Object.values(pos).map((q) => q.x + 420))
       into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 }))
       into(m.id, 'in').forEach((t) => nodes.find((n) => n.id === t)?.data.kind === 'Task' && (pos[t] ??= { x: mx + 20, y: 0 }))
       let y = 490
@@ -308,7 +353,7 @@ export const useStore = create<State>((set, get) => ({
     })
     let spare = 0
     set({
-      nodes: nodes.map((n) => ({ ...n, position: pos[n.id] ?? { x: 280 + models.length * MODEL_GAP, y: 40 + 170 * spare++ } })),
+      nodes: nodes.map((n) => ({ ...n, position: pos[n.id] ?? { x: column, y: 40 + 170 * spare++ } })),
     })
   },
 
@@ -325,6 +370,7 @@ export const useStore = create<State>((set, get) => ({
     set({
       source,
       selTurn: null,
+      testTry: source === 'live' ? get().testTry : null,
       player: { ...get().player, clock: source === 'live' ? (live ? 1e9 : 0) : 0, playing: source === 'recorded', mode: source === 'live' ? (live && live.runs.length > 1 ? '10' : '1') : get().player.mode, run: 0 },
     })
   },
@@ -357,6 +403,7 @@ export const useStore = create<State>((set, get) => ({
         live: { id: b.id, offset: b.offset, status: 'running', runs: b.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })) },
         player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 },
         selTurn: null,
+        testTry: null,
       })
     } catch (e) {
       get().notify((e as Error).message, 'error')
@@ -380,6 +427,7 @@ export const useStore = create<State>((set, get) => ({
         },
         player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 },
         selTurn: null,
+        testTry: null,
       })
     } catch (e) {
       get().notify((e as Error).message, 'error')
@@ -429,7 +477,7 @@ export const useStore = create<State>((set, get) => ({
       // the same draws for both: where A and B are asked the same thing, they get the same answer
       const [a, b] = await Promise.all([start(s.pinned.graph), start(s.graph())])
       const liveOf = (x: typeof a): Live => ({ id: x.id, offset: x.offset, status: 'running', runs: x.runs.map((r) => ({ id: r.id, draw: r.draw, events: [], partial: null, status: 'queued', waiting: null, now: 0 })) })
-      set({ source: 'live', raceA: liveOf(a), live: liveOf(b), player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 }, selTurn: null })
+      set({ source: 'live', raceA: liveOf(a), live: liveOf(b), player: { ...get().player, clock: 0, playing: true, mode: b.runs.length > 1 ? '10' : '1', run: 0 }, selTurn: null, testTry: null })
     } catch (e) {
       get().notify((e as Error).message, 'error')
     }
@@ -453,6 +501,110 @@ export const useStore = create<State>((set, get) => ({
   selectTurn: (turn) => {
     set({ selTurn: turn })
     if (turn != null) set({ nodes: get().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) })
+  },
+  // ---------------------------------------------------------------- tests (the Test tab)
+  saveTest: async (t) => {
+    const p = get().project
+    if (!p) return false
+    try {
+      const saved = t.id ? await api.editTest(p.id, t as Test) : await api.addTest(p.id, t)
+      const tests = p.tests ?? []
+      const old = tests.find((x) => x.id === t.id)
+      // its old results were for the old task or checks; a new name keeps them (the backend does the same)
+      const changed = !!old && (old.task !== saved.task || JSON.stringify(old.checks) !== JSON.stringify(saved.checks))
+      const results = { ...(p.results ?? {}) }
+      if (changed) delete results[saved.id]
+      const suite = get().suite
+      set({
+        project: { ...p, tests: t.id ? tests.map((x) => (x.id === t.id ? saved : x)) : [...tests, saved], results },
+        suite: suite && changed ? { ...suite, tests: suite.tests.filter((r) => r.test !== saved.id) } : suite,
+      })
+      return true
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+      return false
+    }
+  },
+
+  deleteTest: async (id) => {
+    const p = get().project
+    if (!p) return
+    try {
+      await api.deleteTest(p.id, id)
+      const results = { ...(p.results ?? {}) }
+      delete results[id]
+      const suite = get().suite
+      set({ project: { ...p, tests: (p.tests ?? []).filter((t) => t.id !== id), results }, suite: suite && { ...suite, tests: suite.tests.filter((r) => r.test !== id) } })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
+
+  runTests: async (fresh, only) => {
+    const s = get()
+    if (!s.project) return
+    try {
+      set({ suite: await api.runTests(s.project.id, { graph: s.graph(), n: 10, dry_run: s.dryRun, fresh, only }) })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
+
+  pollSuite: async () => {
+    const cur = get().suite
+    if (!cur || cur.status === 'done' || suitePolling) return
+    suitePolling = true
+    try {
+      const st = await api.suite(cur.id)
+      if (get().suite?.id !== cur.id) return
+      set({ suite: st })
+      const p = get().project
+      // a stopped run keeps nothing: the results from before stay
+      if (st.status === 'done' && !st.stopped && p) set({ project: { ...p, results: { ...(p.results ?? {}), ...Object.fromEntries(st.tests.map((t) => [t.test, t])) } } })
+    } catch (e) {
+      if (String((e as Error).message).includes('No such test run')) {
+        // the backend restarted: that run is gone (a run that hadn't finished saved nothing)
+        set({ suite: null })
+        get().notify('That test run ended when the app restarted. Run the tests again.', 'info')
+      } // anything else: the backend is restarting, try again on the next tick
+    } finally {
+      suitePolling = false
+    }
+  },
+
+  stopSuite: async () => {
+    const cur = get().suite
+    if (!cur) return
+    try {
+      await api.stopSuite(cur.id)
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
+  },
+
+  openTry: async (test, result, runId) => {
+    // the test's finished tries go under the canvas; the one you clicked opens at the turn where it went wrong
+    try {
+      const done = result.runs.filter((r) => r.status === 'done')
+      const states = await Promise.all(done.map((r) => api.runState(r.run_id, 0)))
+      const runs: LiveRun[] = states.map((st) => ({ id: st.id, draw: st.draw, events: st.events, partial: null, status: 'done', waiting: null, now: st.now ?? 0 }))
+      const i = Math.max(0, runs.findIndex((r) => r.id === runId))
+      const pick = done[i]
+      const run = prep(runs[i].events, runs[i].draw)
+      const seg = run.segs.find((g) => g.kind === 'model' && g.turn === pick.turn) ?? run.segs.find((g) => g.turn === pick.turn)
+      set({
+        tab: 'build',
+        source: 'live',
+        raceA: null,
+        live: { id: `test-${test.id}`, offset: 0, status: 'done', runs },
+        player: { ...get().player, run: i, mode: runs.length > 1 ? '10' : '1', clock: seg ? Math.max(seg.start, seg.end - 0.05) : run.dur + 3, playing: false },
+        selTurn: pick.turn,
+        nodes: get().nodes.map((n) => (n.selected ? { ...n, selected: false } : n)),
+        testTry: { test, result: { ...result, runs: done } },
+      })
+    } catch (e) {
+      get().notify((e as Error).message, 'error')
+    }
   },
 }))
 
@@ -532,11 +684,50 @@ export const maxDur = (f: Frame | null, mode: '1' | '10') => (!f ? 0 : mode === 
 export const dotClass = (r: Run, done: boolean) =>
   !done ? '' : r.end.passed === true ? 'good' : r.end.passed === false ? 'bad' : r.end.stop_reason === 'answered' ? 'answered' : r.end.stop_reason === 'error' ? 'broke' : 'bad'
 
+/** Every model that can run in the design (Models, and Specialists something asks), one per line: "kind, name, provider, model".
+ * A plain string, for selectors. */
+export const modelsKey = (s: { nodes: BrickNode[]; edges: Edge[] }) =>
+  s.nodes
+    .filter((n) => n.data.kind === 'Model' || (n.data.kind === 'Specialist' && s.edges.some((e) => e.target === n.id && e.targetHandle === 'asked')))
+    .map((n) => [n.data.kind, String(n.data.params.name ?? ''), String(n.data.params.provider ?? 'lmstudio'), String(n.data.params.model ?? '')].join('\t'))
+    .join('\n')
+
+const PAID = ['openai', 'anthropic']
+
+/** Does any model in the design (from modelsKey) run on a paid service? */
+export const anyPaid = (key: string) => key.split('\n').some((l) => PAID.includes(l.split('\t')[2]))
+
+/** Why the design's models can't run here, in plain words, or null. Every model counts, specialists too:
+ * a place that isn't running, a model LM Studio doesn't have, or runs that cost money without a yes. */
+export function modelProblem(key: string, models: Availability | null, paidOk: boolean, runs: number): string | null {
+  const all = key
+    ? key.split('\n').map((l) => {
+        const [kind, name, provider, model] = l.split('\t')
+        return { kind, name, provider, model }
+      })
+    : []
+  for (const m of all) {
+    const where = models?.[m.provider]
+    if (where && !where.ok) return where.help ?? `${m.provider} isn't reachable.`
+    if (where?.ok && m.provider === 'lmstudio' && where.models.length && !where.models.includes(m.model))
+      return `LM Studio doesn't have ${m.model}. In ${m.kind === 'Specialist' ? `the specialist ${m.name}` : 'the Model brick'}, pick one it has: ${where.models.join(', ')}.`
+  }
+  const paid = [...new Set(all.filter((m) => PAID.includes(m.provider)).map((m) => m.provider))]
+  if (paid.length && !paidOk) return `Runs on ${paid.join(' and ')} cost money: ${runs} runs make about ${runs * 3} model calls. Tick the box to go ahead.`
+  return null
+}
+
 /** What changed between two designs, in plain words. */
 export function designDiff(a: Graph, b: Graph, kinds: Record<string, KindSpec>): string[] {
   const out: string[] = []
   const label = (n: Graph['nodes'][number]) =>
-    n.type === 'Tool' ? `the ${n.params.name} tool` : n.type === 'Model' ? `the Model (${n.params.model})` : `the ${kinds[n.type]?.label ?? n.type}`
+    n.type === 'Tool'
+      ? `the ${n.params.name} tool`
+      : n.type === 'Specialist'
+        ? `the specialist ${n.params.name}`
+        : n.type === 'Model'
+          ? `the Model (${n.params.model})`
+          : `the ${kinds[n.type]?.label ?? n.type}`
   const A = new Map(a.nodes.map((n) => [n.id, n]))
   const B = new Map(b.nodes.map((n) => [n.id, n]))
   b.nodes.filter((n) => !A.has(n.id)).forEach((n) => out.push(`added ${label(n)}`))

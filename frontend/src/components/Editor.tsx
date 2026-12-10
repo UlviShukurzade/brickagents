@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, type DragEvent } from 'react'
-import { Background, BackgroundVariant, Controls, MiniMap, Panel, ReactFlow, useReactFlow, type Edge, type IsValidConnection } from '@xyflow/react'
+import { Background, BackgroundVariant, Controls, MiniMap, Panel, ReactFlow, useReactFlow, type Edge, type IsValidConnection, type Node, type NodeProps } from '@xyflow/react'
 import BrickNode from './BrickNode'
 import Inspector from './Inspector'
 import RunCard from './RunCard'
@@ -7,7 +7,19 @@ import RunsPanel from './RunsPanel'
 import { ReturnEdge, WireEdge, type Wire } from './Wires'
 import { maxDur, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 
-const nodeTypes = { brick: BrickNode }
+/** The dashed box around a specialist and its own tools: its own conversation, apart from the model that asks it. */
+type FrameNode = Node<{ name: string; active: boolean }, 'frame'>
+function SpecialistFrame({ data }: NodeProps<FrameNode>) {
+  return (
+    <div className={`sp-frame ${data.active ? 'active' : ''}`}>
+      <span className="sp-frame-label">
+        <b className="mono">{data.name}</b>’s own conversation · it only sees what it’s asked
+      </span>
+    </div>
+  )
+}
+
+const nodeTypes = { brick: BrickNode, frame: SpecialistFrame }
 // leave room on the left for the run card floating over the canvas, when there is room to leave
 const fitPadding = (width: number) => ({ top: '24px', bottom: '24px', left: width > 900 ? '300px' : '24px', right: '24px' }) as const
 const edgeTypes = { wire: WireEdge, return: ReturnEdge }
@@ -24,7 +36,7 @@ function Palette() {
     <aside className="palette">
       <div className="palette-head">
         <div className="palette-hint">
-          <b>Click</b> to add a brick where it belongs, wired to the Model. Or drag it onto the canvas and wire it yourself.
+          <b>Click</b> to add a brick where it belongs, wired to the Model. Select a Specialist first to give it a tool of its own. Or drag it onto the canvas and wire it yourself.
         </div>
       </div>
       <div className="palette-list">
@@ -114,7 +126,10 @@ function flowingWires(frame: Frame | null, edges: Edge[]): Set<string> {
         } else between(segBrick(frame, prev), b)
       }
     }
-    if (a.kind === 'tool' && b && prevModel) between(segBrick(frame, prevModel), b)
+    if (a.kind === 'tool' && b && edges.some((e) => e.target === b && e.targetHandle === 'asked')) {
+      // a specialist's answer, going back to the model that asked it
+      edges.filter((e) => e.target === b && e.targetHandle === 'asked').forEach((e) => on.add(`ret-${e.id}`))
+    } else if (a.kind === 'tool' && b && prevModel) between(segBrick(frame, prevModel), b)
     if (a.kind === 'route') between(b, a.target)
     if ((a.kind === 'waiting' || a.kind === 'human') && b) into(b, 'in')
   } else if (now.done && clock - run.dur < 2.5) {
@@ -203,6 +218,51 @@ function Canvas() {
     [nodes, edges, kinds],
   )
 
+  // a frame behind each specialist and its own tools; it lights up while the specialist works
+  const shown = useMemo(() => {
+    const active = frame && !frame.now.done ? frame.now.active : null
+    const frames: FrameNode[] = []
+    // everything a specialist can reach through its tools port is its own: its tools, and its own specialists' too
+    const below = (id: string, seen: string[] = []): string[] => {
+      for (const e of edges)
+        if (e.source === id && e.sourceHandle === 'tools' && !seen.includes(e.target)) {
+          seen.push(e.target)
+          below(e.target, seen)
+        }
+      return seen
+    }
+    // how many specialists deep it goes, so a frame around another frame sits a little further out
+    const depth = (id: string, path: string[] = []): number =>
+      1 + Math.max(0, ...edges.filter((e) => e.source === id && e.sourceHandle === 'tools' && !path.includes(e.target) && nodes.find((n) => n.id === e.target)?.data.kind === 'Specialist').map((e) => depth(e.target, [...path, id])))
+    for (const sp of nodes.filter((n) => n.data.kind === 'Specialist')) {
+      const own = below(sp.id).filter((id) => id !== sp.id)
+      const boxes = [sp.id, ...own].flatMap((id) => {
+        const n = nodes.find((x) => x.id === id)
+        return n ? [{ x: n.position.x, y: n.position.y, w: n.measured?.width ?? 240, h: n.measured?.height ?? 120 }] : []
+      })
+      const extra = (depth(sp.id) - 1) * 22
+      const x0 = Math.min(...boxes.map((b) => b.x)) - 22 - extra
+      const y0 = Math.min(...boxes.map((b) => b.y)) - 52 - extra * 2
+      const x1 = Math.max(...boxes.map((b) => b.x + b.w)) + 22 + extra
+      const y1 = Math.max(...boxes.map((b) => b.y + b.h)) + 22 + extra
+      const on = !!active?.parent && !!active.brick && [sp.id, ...own].includes(active.brick)
+      frames.push({
+        id: `frame-${sp.id}`,
+        type: 'frame',
+        position: { x: x0, y: y0 },
+        width: x1 - x0,
+        height: y1 - y0,
+        data: { name: String(sp.data.params.name || 'specialist'), active: on },
+        selectable: false,
+        draggable: false,
+        connectable: false,
+        focusable: false,
+        zIndex: -1,
+      })
+    }
+    return [...frames, ...nodes] as (FrameNode | BrickNodeT)[]
+  }, [nodes, edges, frame])
+
   // the wires as drawn: labels, the result arcs going back to the model, and what the run is doing now
   const wires = useMemo(() => {
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]))
@@ -221,7 +281,8 @@ function Canvas() {
       const cls: string[] = []
       if (e.sourceHandle === 'tools') {
         cls.push('tools')
-        if (!labelledCall) label = 'asks for a tool'
+        if (t?.data.kind === 'Specialist') label = 'asks it'
+        else if (!labelledCall) label = 'asks for a tool'
       } else if (e.targetHandle === 'memory') cls.push('mem')
       else if (s?.data.kind === 'Model' && e.sourceHandle === 'answer') label = 'answer'
       else if (e.sourceHandle?.startsWith('route:') || e.sourceHandle === 'otherwise') label = e.sourceHandle.replace('route:', '')
@@ -230,11 +291,11 @@ function Canvas() {
       if (flows.has(e.id)) cls.push('flow')
       const style = e.sourceHandle === 'tools' && frame?.ten ? { strokeWidth: 2 + (thick[e.target] ?? 0) * 0.9 } : undefined
       out.push({ ...e, type: 'wire', className: cls.join(' '), data: { label }, style })
-      if (e.sourceHandle === 'tools' && t?.data.kind === 'Tool') {
+      if (e.sourceHandle === 'tools' && (t?.data.kind === 'Tool' || t?.data.kind === 'Specialist')) {
         out.push({
           id: `ret-${e.id}`,
           source: e.target,
-          sourceHandle: 'ret',
+          sourceHandle: t.data.kind === 'Specialist' ? 'retout' : 'ret',
           target: e.source,
           targetHandle: 'ret',
           type: 'return',
@@ -242,7 +303,7 @@ function Canvas() {
           selectable: false,
           deletable: false,
           focusable: false,
-          data: { label: labelledCall ? undefined : 'result goes back' },
+          data: { label: t.data.kind === 'Specialist' ? 'its answer goes back' : labelledCall ? undefined : 'result goes back' },
         })
         labelledCall = true
       }
@@ -252,12 +313,12 @@ function Canvas() {
 
   return (
     <div className="canvas" ref={wrapRef} onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
-      <ReactFlow<BrickNodeT, Wire>
-        nodes={nodes}
+      <ReactFlow<BrickNodeT | FrameNode, Wire>
+        nodes={shown}
         edges={wires}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
-        onNodesChange={onNodesChange}
+        onNodesChange={onNodesChange as never}
         onEdgesChange={onEdgesChange as never}
         onConnect={onConnect}
         onNodeDragStart={() => checkpoint()}
@@ -282,7 +343,7 @@ function Canvas() {
           pannable
           zoomable
           position="bottom-right"
-          nodeColor={(n) => useStore.getState().kinds[(n as BrickNodeT).data.kind]?.color ?? '#666'}
+          nodeColor={(n) => (n.type === 'frame' ? 'transparent' : (useStore.getState().kinds[(n as BrickNodeT).data.kind]?.color ?? '#666'))}
           maskColor="rgba(10,12,16,0.7)"
         />
       </ReactFlow>

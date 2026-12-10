@@ -10,6 +10,7 @@ export default function RunsPanel() {
   const runIdx = useStore((s) => s.player.run)
   const selTurn = useStore((s) => s.selTurn)
   const raceA = useStore((s) => s.raceA)
+  const names = useStore((s) => s.nodes.map((n) => `${n.id}\n${n.data.kind === 'Specialist' ? n.data.params.name : ''}`).join('\t'))
   const { setPlayer, selectTurn } = useStore.getState()
 
   if (!frame)
@@ -65,11 +66,14 @@ export default function RunsPanel() {
                 return (
                   <button
                     key={s.turn}
-                    className={`turn-chip ${live ? 'now' : ''} ${selTurn === s.turn ? 'sel' : ''} ${s.replayed ? 'replayed' : ''}`}
+                    className={`turn-chip ${live ? 'now' : ''} ${selTurn === s.turn ? 'sel' : ''} ${s.replayed ? 'replayed' : ''} ${s.parent ? 'inner' : ''}`}
                     onClick={() => selectTurn(s.turn)}
                   >
                     <div className="t">
-                      <span>Turn {s.turn}</span>
+                      <span>
+                        Turn {s.turn}
+                        {s.parent && <span className="chip-who"> · {specialistName(names, s.brick)}</span>}
+                      </span>
                       <span>{s.replayed ? 'as before' : `${(s.end - s.start).toFixed(1)} s`}</span>
                     </div>
                     <div className="what">{!did ? (s.pending && s.fin.text ? 'Writing…' : 'Thinking…') : did === 'answer' ? 'Answers' : `→ ${did}`}</div>
@@ -86,6 +90,13 @@ export default function RunsPanel() {
     </section>
   )
 }
+
+/** A specialist's name, from "id\nname" pairs (plain strings from the store). */
+const specialistName = (names: string, brick: string | null) =>
+  names
+    .split('\t')
+    .map((x) => x.split('\n'))
+    .find(([id]) => id === brick)?.[1] || 'specialist'
 
 /** A against B: the same tries of two designs, side by side, with what differs between them. */
 function RaceView({ a, b, cur, onPick }: { a: Live; b: Run[]; cur: number; onPick: (i: number) => void }) {

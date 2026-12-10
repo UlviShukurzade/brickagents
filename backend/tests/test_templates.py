@@ -8,7 +8,10 @@ def test_every_template_has_recordings_that_match_it():
     for t in TEMPLATES:
         sets = recordings(t["id"])
         assert sets, f"{t['id']} has no recordings"
-        tools = {n["params"]["name"] for n in graph_for(t)["nodes"] if n["type"] == "Tool"}
+        g = graph_for(t)
+        first = {e["target"] for e in g["edges"] if e["source"] == "model" and e["sourceHandle"] == "tools"}
+        tools = {n["params"]["name"] for n in g["nodes"] if n["id"] in first}
+        every = {n["params"]["name"] for n in g["nodes"] if n["type"] in ("Tool", "Specialist")}
         for s in sets:
             assert len(s["runs"]) >= 10
             for run in s["runs"]:
@@ -18,7 +21,7 @@ def test_every_template_has_recordings_that_match_it():
                 assert start.instructions == t["instructions"], (s["id"], "instructions changed")
                 assert set(start.tools) == tools
                 called = {e.name for e in events if e.type == "tool_called"}
-                assert called <= tools
+                assert called <= every
                 assert events[-1].type == "run_finished"
 
 

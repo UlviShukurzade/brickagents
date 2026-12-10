@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 
-from . import db, providers
+from . import db, providers, testing
 from .graph import compile_plan
 from .recorder import Cached
 from .runtime.runner import Runner
@@ -37,14 +37,16 @@ _SLOTS = {"local": threading.Semaphore(2), "cloud": threading.Semaphore(4), "tes
 def slots_for(graph: dict) -> threading.Semaphore:
     if providers.override is not None:
         return _SLOTS["test"]
-    kind = next((n.get("params", {}).get("provider", "lmstudio") for n in graph.get("nodes", []) if n.get("type") == "Model"),
-                "lmstudio")
-    return _SLOTS["local" if kind in ("lmstudio", "ollama") else "cloud"]
+    # specialists count too: one model on this computer is enough to make the whole run share its GPU
+    asked = {e.get("target") for e in graph.get("edges", []) if e.get("targetHandle") == "asked"}
+    kinds = {n.get("params", {}).get("provider", "lmstudio") for n in graph.get("nodes", [])
+             if n.get("type") == "Model" or (n.get("type") == "Specialist" and n.get("id") in asked)} or {"lmstudio"}
+    return _SLOTS["local" if kinds & {"lmstudio", "ollama"} else "cloud"]
 
 
 class Job:
     def __init__(self, project_id: str | None, graph: dict, task: str | None, draw: int, dry_run: bool, use_cache: bool,
-                 expect: dict | None = None, resume: dict | None = None):
+                 expect: dict | None = None, resume: dict | None = None, auto_approve: bool = False):
         self.id = uuid.uuid4().hex[:12]
         self.project_id, self.graph, self.task = project_id, graph, task
         self.draw, self.dry_run, self.use_cache, self.expect, self.resume = draw, dry_run, use_cache, expect, resume
@@ -59,6 +61,7 @@ class Job:
         self.answer = True
         self.t0 = time.monotonic()
         self.cached = None
+        self.auto_approve = auto_approve          # tests don't wait for a person at a Human check
 
     # called from the run's thread
     def emit(self, kind: str, **fields) -> dict:
@@ -80,6 +83,8 @@ class Job:
                 self.partial["thinking"] += thinking
 
     def ask_human(self, brick: str, show: str) -> bool:
+        if self.auto_approve:
+            return True
         self.status, self.waiting = "waiting", brick
         self.answered.clear()
         while not self.answered.wait(0.2):
@@ -138,17 +143,67 @@ class Batch:
         return {"id": self.id, "status": status, "offset": self.offset, "runs": runs}
 
 
+class Suite:
+    """Every test of a project, each run n times on one design. Saves its results when the last run ends."""
+
+    def __init__(self, project_id: str | None, design: str, tests: list[dict], batches: list[Batch], on_done=None):
+        self.id = uuid.uuid4().hex[:12]
+        self.project_id, self.design, self.tests, self.batches, self.on_done = project_id, design, tests, batches, on_done
+        self.judged: dict[str, dict] = {}         # run id -> classify() of a finished run
+        self.saved = False
+        self.stopped = False                      # stopped by a person: its half-done results are not kept
+        self.lock = threading.Lock()
+
+    def results(self) -> list[dict]:
+        out = []
+        for test, batch in zip(self.tests, self.batches):
+            runs = []
+            for j in batch.jobs:
+                if j.status == "done" and j.id not in self.judged:
+                    with j.lock:
+                        events = list(j.events)
+                    self.judged[j.id] = testing.classify(events, test["checks"], done=True)
+                verdict = self.judged.get(j.id) or {"passed": None, "group": None, "turn": None, "why": ""}
+                runs.append({"run_id": j.id, "draw": j.draw, "status": j.status, **verdict})
+            out.append({"test": test["id"], "design": self.design, "at": time.time(), "runs": runs,
+                        **testing.summary(runs)})
+        return out
+
+    def state(self) -> dict:
+        with self.lock:
+            results = self.results()
+            done = all(r["status"] == "done" for t in results for r in t["runs"])
+            if done and not self.saved and self.on_done and not self.stopped:
+                self.saved = True
+                self.on_done(results)
+        return {"id": self.id, "status": "done" if done else "running", "stopped": self.stopped, "design": self.design,
+                "tests": results}
+
+    def stop(self) -> bool:
+        """Stop the runs still going. A suite that already finished is not stopped: its results stand."""
+        with self.lock:
+            if self.saved or all(j.status == "done" for b in self.batches for j in b.jobs):
+                return False
+            self.stopped = True
+        for b in self.batches:
+            for j in b.jobs:
+                j.stop_flag.set()
+        return True
+
+
 class JobManager:
     def __init__(self, keep: int = 64):
         self.jobs: OrderedDict[str, Job] = OrderedDict()
         self.batches: OrderedDict[str, Batch] = OrderedDict()
+        self.suites: OrderedDict[str, Suite] = OrderedDict()
         self.keep = keep
         self.lock = threading.Lock()
         db.mark_interrupted()
 
     def start_batch(self, graph: dict, *, n: int = 10, project_id: str | None = None, dry_run: bool = True,
                     fresh: bool = False, expect: dict | None = None, resume: dict | None = None,
-                    draws: list[int] | None = None) -> Batch:
+                    draws: list[int] | None = None, task: str | None = None, auto_approve: bool = False,
+                    keep: bool = True) -> Batch:
         """n runs of a design. The same draws as last time unless fresh, so an unchanged design replays from the
         recording (no model calls) and a changed one only pays for what changed."""
         compile_plan(graph)
@@ -156,8 +211,10 @@ class JobManager:
         offset = db.next_draw(design_hash(graph)) - 1 if fresh else 0
         draws = draws or [offset + i + 1 for i in range(n)]
         jobs = [self.start(graph, project_id=project_id, dry_run=dry_run, use_cache=True, draw=d, expect=expect,
-                           resume=resume) for d in draws]
+                           resume=resume, task=task, auto_approve=auto_approve) for d in draws]
         batch = Batch(jobs, offset)
+        if not keep:
+            return batch
         with self.lock:
             self.batches[batch.id] = batch
             while len(self.batches) > 8:
@@ -167,12 +224,37 @@ class JobManager:
     def batch(self, batch_id: str) -> Batch | None:
         return self.batches.get(batch_id)
 
+    def start_suite(self, graph: dict, tests: list[dict], *, n: int = 10, project_id: str | None = None,
+                    dry_run: bool = True, fresh: bool = False, on_done=None) -> Suite:
+        """Each test n times on this design: its own task, its own checks, Human checks approved."""
+        compile_plan(graph)
+        n = max(1, min(20, int(n)))
+        offset = db.next_draw(design_hash(graph)) - 1 if fresh else 0    # every test gets the same tries
+        draws = [offset + i + 1 for i in range(n)]
+        batches = [self.start_batch(graph, n=n, project_id=project_id, dry_run=dry_run, draws=draws, expect=t["checks"],
+                                    task=t["task"], auto_approve=True, keep=False) for t in tests]
+        suite = Suite(project_id, design_hash(graph), tests, batches, on_done)
+        with self.lock:
+            self.suites[suite.id] = suite
+            while len(self.suites) > 4:
+                self.suites.popitem(last=False)
+
+        def watch() -> None:                       # save the results when the last run ends, watched or not
+            while any(j.status != "done" for b in batches for j in b.jobs):
+                time.sleep(0.25)
+            suite.state()
+        threading.Thread(target=watch, daemon=True, name=f"suite-{suite.id}").start()
+        return suite
+
+    def suite(self, suite_id: str) -> Suite | None:
+        return self.suites.get(suite_id)
+
     def start(self, graph: dict, *, project_id: str | None = None, task: str | None = None, dry_run: bool = True,
               use_cache: bool = False, draw: int | None = None, expect: dict | None = None,
-              resume: dict | None = None) -> Job:
+              resume: dict | None = None, auto_approve: bool = False) -> Job:
         compile_plan(graph)                       # raises CompileError with a plain-word reason
         design = design_hash(graph)
-        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache, expect, resume)
+        job = Job(project_id, graph, task, draw or db.next_draw(design), dry_run, use_cache, expect, resume, auto_approve)
         model = next((n["params"] for n in graph["nodes"] if n["type"] == "Model"), {})
         db.add_run({"id": job.id, "project_id": project_id, "design": design, "draw": job.draw,
                     "model": model.get("model"), "provider": model.get("provider"), "task": task or "",

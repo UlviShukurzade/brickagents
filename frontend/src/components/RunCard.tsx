@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
+import type { RunEvent } from '../events'
 import { argsText, stopWords } from '../player'
-import { designDiff, fromFlow, maxDur, selectFrame, useStore } from '../store'
+import { anyPaid, designDiff, fromFlow, maxDur, modelProblem, modelsKey, selectFrame, useStore } from '../store'
+import { TestEditor } from './TestTab'
 import { Spinner } from './ui'
 
 /** The floating card on the canvas: run your design live, or play the template's recordings. */
@@ -66,25 +68,27 @@ function LivePanel() {
     return c ? (c.task === task ? c.words : 'changed') : ''
   })
   const [paidOk, setPaidOk] = useState(false)
+  const testTryAll = useStore((s) => s.testTry)
+  const selTurn = useStore((s) => s.selTurn)
+  const task = useStore((s) => String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? ''))
   const { runLive, stopLive, answerLive, setPlayer } = useStore.getState()
 
   const model = modelKey ? { provider: modelKey.split('\n')[0], name: modelKey.split('\n')[1] } : null
   const where = model && models?.[model.provider]
   const missing = model && where?.ok && model.provider === 'lmstudio' && where.models.length && !where.models.includes(model.name)
-  const paid = model?.provider === 'openai' || model?.provider === 'anthropic'
+  // every model in the design is checked, specialists too
+  const allModels = useStore(modelsKey)
+  const paid = anyPaid(allModels)
   const blocked = !model
     ? 'Add a Model brick to run it.'
     : analysis && !analysis.ok
       ? `Fix the red bricks first. ${analysis.issues[0] ?? ''}`
-      : where && !where.ok
-        ? where.help
-        : missing
-          ? `LM Studio doesn't have ${model.name}. In the Model brick, pick one it has: ${where!.models.join(', ')}.`
-          : paid && !paidOk
-            ? `Runs on ${model.provider} cost money: ${runCount} runs make about ${runCount * 3} model calls. Tick the box to go ahead.`
-            : null
+      : modelProblem(allModels, models, paidOk, runCount)
   const running = !!live && live.status !== 'done'
   const runs = live?.runs ?? []
+  // a test's tries, opened from the Test tab: the note follows the one you're watching
+  const testTry = testTryAll && live?.id === `test-${testTryAll.test.id}` ? testTryAll : null
+  const watchedTry = testTry?.result.runs.find((r) => r.run_id === runs[watched]?.id) ?? null
   const counts = { done: runs.filter((r) => r.status === 'done').length, running: runs.filter((r) => r.status === 'running').length, waiting: runs.filter((r) => r.status === 'waiting').length, queued: runs.filter((r) => r.status === 'queued').length }
   const me = runs[watched]
   const events = me?.events ?? []
@@ -102,7 +106,23 @@ function LivePanel() {
   return (
     <>
       <TaskBox />
-      {forkEdits > 0 ? (
+      {testTry ? (
+        <div className="callout info rc-test">
+          <div>
+            <b>From the test “{testTry.test.name}”</b>
+            {watchedTry && (
+              <>
+                , try {watchedTry.draw}. {watchedTry.passed ? 'It was right.' : watchedTry.why}
+                {watchedTry.turn ? ` It went wrong at turn ${watchedTry.turn}${selTurn === watchedTry.turn ? ', open on the right' : ''}.` : ''}
+              </>
+            )}
+          </div>
+          {testTry.test.task !== task && <div className="muted">Its task: “{testTry.test.task}”. Running from here uses the task on the canvas.</div>}
+          <button className="btn small" onClick={() => useStore.getState().setTab('test')}>
+            ← Back to the tests
+          </button>
+        </div>
+      ) : forkEdits > 0 ? (
         <div className="rc-note">You changed what the model was sent, so nothing says right or wrong: the template's check was written for the original.</div>
       ) : checkWords === 'changed' ? (
         <div className="rc-note">You changed the task, so nothing says right or wrong: the template's check was for its own task.</div>
@@ -229,6 +249,7 @@ function LivePanel() {
               {error.message}
             </div>
           )}
+          {!testTry && <SaveAsTest events={events} />}
         </div>
       )}
       {dry.length > 0 && (
@@ -245,6 +266,33 @@ function LivePanel() {
       )}
       {!live && !blocked && (
         <div className="rc-note">Runs your design on this model, live, {runCount === 1 ? 'once' : `${runCount} times`}. Each try can go a different way.</div>
+      )}
+    </>
+  )
+}
+
+/** Keep this run's task, and what a right run looks like, as a test for the Test tab. */
+function SaveAsTest({ events }: { events: RunEvent[] }) {
+  const [open, setOpen] = useState(false)
+  const checks = useStore((s) => s.project?.checks)
+  const start = events.find((e) => e.type === 'run_started')
+  const end = events.find((e) => e.type === 'run_finished')
+  if (!start || start.type !== 'run_started' || !end || end.type !== 'run_finished') return null
+  const task = start.task_text ?? ''
+  const own = checks && checks.task === task ? checks.expect : null
+  // the tools it used are a good guess at what a right run uses, when it answered
+  const used = [...new Set(events.flatMap((e) => (e.type === 'tool_called' && !e.parent && e.valid !== false ? [e.name] : [])))]
+  return (
+    <>
+      <button className="btn small rc-save-test" onClick={() => setOpen(true)} title="Run this task 10 times on the Test tab, and see how often it's right">
+        Save as a test
+      </button>
+      {open && (
+        <TestEditor
+          initial={{ name: task.length > 60 ? task.slice(0, 59) + '…' : task, task, checks: own ?? { must_call: end.stop_reason === 'answered' ? used : [] } }}
+          answer={end.answer}
+          onClose={() => setOpen(false)}
+        />
       )}
     </>
   )
@@ -400,6 +448,7 @@ function RecordedPanel() {
                 <span style={{ color: 'var(--bad)' }}>Not right:</span> {e.reasons.join('; ')}.
               </>
             )}
+            <SaveAsTest events={set.runs[Math.min(player.run, set.runs.length - 1)]?.events ?? []} />
           </>
         ) : frame.now.turn ? (
           `Turn ${frame.now.turn}. Each turn the model reads everything again, then decides.`

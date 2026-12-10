@@ -15,7 +15,12 @@ export const EXPLAIN: Record<string, Explainer> = {
   Tool: {
     what: 'A function the model can ask for. The model never runs it. It writes a request, the program runs the tool and sends the result back as a new message.',
     why: 'The model only knows a tool by its name and its description. Change the description and you change when it gets used.',
-    look: 'The dashed line coming back is the result going into Memory, so the model reads it on its next turn.',
+    look: 'The dashed line coming back is the result going back to the model that asked for it. It reads it on its next turn, with everything else.',
+  },
+  Specialist: {
+    what: 'A second model that your Model can ask, like a tool. Often called a sub-agent. Your Model writes it a request; it works on that with its own instructions and its own tools, then its answer goes back as the result.',
+    why: "It starts fresh every time it's asked. It never sees your Model's task, instructions or history: only the request. Whatever the request leaves out, it doesn't know.",
+    look: 'The dashed frame is its own conversation. Click one of its turns under the canvas to see exactly what it was sent: usually much less than your Model.',
   },
   Memory: {
     what: "The list of messages that grows each turn: the task, the model's own earlier replies and every tool result. It doesn't think; it decides what the model is sent.",

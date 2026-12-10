@@ -3,6 +3,7 @@ import { ReactFlowProvider } from '@xyflow/react'
 import { api, type ProjectSummary, type Template } from './api'
 import { useStore } from './store'
 import Editor from './components/Editor'
+import TestTab from './components/TestTab'
 import { Empty, Modal, Spinner } from './components/ui'
 
 /** Check the design (in plain words) whenever it changes. */
@@ -172,6 +173,7 @@ function TopBar({ onNew }: { onNew: () => void }) {
   const tab = useStore((s) => s.tab)
   const saving = useStore((s) => s.saving)
   const analysis = useStore((s) => s.analysis)
+  const testing = useStore((s) => s.suite?.status === 'running')
   const { setTab, setProjectName } = useStore.getState()
   return (
     <header className="topbar">
@@ -196,6 +198,7 @@ function TopBar({ onNew }: { onNew: () => void }) {
             <span className="step">{i + 1}</span>
             {label}
             {k === 'build' && analysis && !analysis.ok && <span className="tab-dot" />}
+            {k === 'test' && testing && <span className="tab-dot running" />}
           </button>
         ))}
       </nav>
@@ -227,6 +230,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null)
   useAnalysis()
   useAutosave()
+  useEffect(() => {
+    // tests keep running (and their dots keep filling in) while you look at another tab
+    const t = setInterval(() => useStore.getState().pollSuite(), 400)
+    return () => clearInterval(t)
+  }, [])
 
   useEffect(() => {
     ;(async () => {
@@ -280,10 +288,8 @@ export default function App() {
               </ReactFlowProvider>
             </div>
             {tab === 'test' && (
-              <div className="view view-empty">
-                <Empty title="Tests come later">
-                  Here you'll save tasks as tests, run each one ten times and see which ones pass, which fail and which only pass sometimes.
-                </Empty>
+              <div className="view">
+                <TestTab />
               </div>
             )}
             {tab === 'deploy' && (

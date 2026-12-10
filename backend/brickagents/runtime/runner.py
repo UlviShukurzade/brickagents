@@ -50,6 +50,23 @@ class Stopped(Exception):
     pass
 
 
+class TurnLimit(Exception):
+    pass
+
+
+def specialist_spec(params: dict) -> dict:
+    """How a model that asks a specialist is told about it: like any tool, with one input, the request."""
+    return {"name": str(params.get("name", "")), "description": str(params.get("description", "")),
+            "parameters": {"type": "object", "properties": {"request": {
+                "type": "string", "description": "What you need it to do, in your own words. It knows nothing else."}},
+                "required": ["request"]}}
+
+
+def spec_of(node: dict) -> dict:
+    """How a model is told about one of its tools: a Tool, or a Specialist."""
+    return specialist_spec(node["params"]) if node["type"] == "Specialist" else spec_for(node["params"])
+
+
 class Runner:
     def __init__(self, graph: dict, *, emit: Emit, task: str | None = None, draw: int = 1, dry_run: bool = True,
                  ask_human: AskHuman | None = None, stopped: Callable[[], bool] = lambda: False,
@@ -74,6 +91,7 @@ class Runner:
         self.totals = {"prompt_tokens": 0, "completion_tokens": 0, "model_ms": 0, "tool_calls": 0,
                        "invalid_tool_calls": 0, "text_tool_calls": 0, "dry": 0}
         self.called: list[str] = []
+        self.asked: dict[str, int] = {}          # how many times each specialist has been asked
         self.started = dt.datetime.now(dt.timezone.utc)
 
     # ------------------------------------------------------------ helpers
@@ -83,8 +101,8 @@ class Runner:
         return self.providers[mid]
 
     def tools_of(self, mid: str) -> dict[str, tuple[str, dict]]:
-        """A Model's tools by name: (brick id, how the model is told about it)."""
-        return {self.nodes[t]["params"].get("name"): (t, spec_for(self.nodes[t]["params"])) for t in self.nodes[mid]["tools"]}
+        """A Model's tools by name: (brick id, how the model is told about it). Specialists are tools too."""
+        return {self.nodes[t]["params"].get("name"): (t, spec_of(self.nodes[t])) for t in self.nodes[mid]["tools"]}
 
     def check(self):
         if self.stopped():
@@ -110,6 +128,7 @@ class Runner:
                 self.emit(e["type"], **{k: v for k, v in e.items() if k not in ("seq", "t", "type")}, replayed=True)
             self.histories = {k: [dict(m) for m in v] for k, v in self.resume["histories"].items()}
             self.called = list(self.resume["called"])
+            self.asked = dict(self.resume.get("asked", {}))
             self.turn = self.resume["turn"]
             current, message = self.resume["brick"], None
             if current not in self.nodes or self.nodes[current]["type"] != "Model":
@@ -121,9 +140,6 @@ class Runner:
                 kind = node["type"]
                 if kind == "Model":
                     answer = self.model_loop(current, message)
-                    if answer is None:
-                        stop = "turn_limit"
-                        break
                     message, current = answer, node["answer"]
                 elif kind == "Router":
                     route = route_for(node["params"], message)
@@ -145,11 +161,13 @@ class Runner:
                     current = node.get("next")
         except Stopped:
             stop = "stopped"
+        except TurnLimit:
+            stop = "turn_limit"
         except ProviderError as e:
             self.emit("error", message=str(e), turn=self.turn)
             stop = "error"
         final = answer if stop == "answered" else None
-        verdict = check(self.expect, final, self.called) if self.expect else {"passed": None, "reasons": []}
+        verdict = check(self.expect, final, self.called, self.turn) if self.expect else {"passed": None, "reasons": []}
         if self.expect and stop in ("turn_limit", "rejected"):
             verdict = {"passed": False, "reasons": ["it hit the turn limit" if stop == "turn_limit" else "a person said no"]}
         elif stop in ("error", "stopped"):
@@ -158,36 +176,45 @@ class Runner:
                          reasons=verdict["reasons"], turns=self.turn, called=self.called, totals=self.totals,
                          seconds=round(time.monotonic() - t0, 2), brick=stop_brick)
 
-    def model_loop(self, mid: str, message: str | None) -> str | None:
-        """One Model's turns until it answers. None if the turn limit is reached first."""
+    def model_loop(self, mid: str, message: str | None, *, thread: str | None = None, parent: str | None = None,
+                   asked: str | None = None) -> str:
+        """One Model's turns until it answers. Raises TurnLimit if the run's turn limit comes first.
+
+        thread: whose history this is (a specialist starts a fresh one each time it is asked);
+        parent: the tool call that asked a specialist; asked: what it was asked."""
+        thread = thread or mid
         p = self.nodes[mid]["params"]
-        hist = self.histories.setdefault(mid, [])
+        hist = self.histories.setdefault(thread, [])
         if message is not None and (not hist or (hist[-1].get("role") == "assistant" and hist[-1].get("content") != message)):
             hist.append({"role": "user", "content": message})
         tools = self.tools_of(mid)
         specs = [s for _, s in tools.values()]
         memory = self.nodes[self.nodes[mid]["memory"]]["params"] if self.nodes[mid]["memory"] else None
         provider = self.provider(mid)
+        where = {"brick": mid, "thread": thread, "parent": parent}
+        first = True
         while True:
             self.check()
             if self.turn >= self.max_turns:
-                return None
+                raise TurnLimit()
             self.turn += 1
             turn = self.turn
             messages, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory,
-                                                 limit=int(p.get("context", 8192)))
-            self.emit("step_started", node="model", brick=mid, turn=turn)
-            self.emit("sent", brick=mid, turn=turn, parts=parts, cut=cut, limit=int(p.get("context", 8192)),
-                      est_tokens=sum(x["tokens"] for x in parts))
+                                                 limit=int(p.get("context", 8192)),
+                                                 opening="Request" if self.nodes[mid]["type"] == "Specialist" else "Task")
+            self.emit("step_started", node="model", turn=turn, **where)
+            self.emit("sent", turn=turn, parts=parts, cut=cut, limit=int(p.get("context", 8192)),
+                      est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}))
+            first = False
             on_delta = (lambda t, th: self.partial(mid, turn, t, th)) if self.partial else None
             r = provider.chat(messages, specs, temperature=p.get("temperature"), seed=self.draw,
                               context=int(p.get("context", 8192)), on_delta=on_delta)
             calls = [{"id": f"call_{turn}_{i}", "name": c["name"], "arguments": c["arguments"]}
                      for i, c in enumerate(r.tool_calls)]
             as_text = not calls and looks_like_text_tool_call(r.text, list(tools))
-            self.emit("model_call_finished", brick=mid, turn=turn, text=r.text, thinking=r.thinking, tool_calls=calls,
+            self.emit("model_call_finished", turn=turn, text=r.text, thinking=r.thinking, tool_calls=calls,
                       tool_call_as_text=as_text, prompt_tokens=r.prompt_tokens, completion_tokens=r.completion_tokens,
-                      latency_ms=r.latency_ms, finish_reason=r.finish_reason, cached=r.cached)
+                      latency_ms=r.latency_ms, finish_reason=r.finish_reason, cached=r.cached, **where)
             self.totals["prompt_tokens"] += r.prompt_tokens or 0
             self.totals["completion_tokens"] += r.completion_tokens or 0
             self.totals["model_ms"] += r.latency_ms
@@ -199,13 +226,21 @@ class Runner:
                 self.check()
                 self.totals["tool_calls"] += 1
                 tid, spec = tools.get(c["name"], (None, None))
-                self.emit("step_started", node="tool", brick=tid, turn=turn, tool=c["name"])
+                self.emit("step_started", node="tool", brick=tid, turn=turn, tool=c["name"], thread=thread, parent=parent)
                 args, err = (None, f"there is no tool called '{c['name']}'") if spec is None \
                     else check_args(spec, c["arguments"])
                 dry = False
                 if err:
                     result, valid = f"Error: {err}", False
                     self.totals["invalid_tool_calls"] += 1
+                elif self.nodes[tid]["type"] == "Specialist":
+                    # a specialist: its own loop, from a fresh start, knowing only what it was asked
+                    self.asked[tid] = self.asked.get(tid, 0) + 1
+                    request = args.get("request", "")
+                    result = self.model_loop(tid, request, thread=f"{tid}#{self.asked[tid]}", parent=c["id"],
+                                             asked=request)
+                    valid = True
+                    self.called.append(c["name"])
                 else:
                     result, dry = run_tool(self.nodes[tid]["params"], args, dry_run=self.dry_run,
                                            now=self.started.strftime("%A, %H:%M"))
@@ -213,7 +248,8 @@ class Runner:
                     self.called.append(c["name"])
                     self.totals["dry"] += int(dry)
                 self.emit("tool_called", brick=tid, turn=turn, id=c["id"], name=c["name"],
-                          arguments=args if valid else c["arguments"], result=result, valid=valid, dry=dry)
+                          arguments=args if valid else c["arguments"], result=result, valid=valid, dry=dry,
+                          thread=thread, parent=parent)
                 hist.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": result})
 
 
@@ -250,7 +286,7 @@ def next_move(graph: dict, state: dict, *, draw: int, provider_for: Callable[[di
     if mid not in nodes or nodes[mid]["type"] != "Model":
         raise ValueError("The model that took that turn isn't in this design any more.")
     p = nodes[mid]["params"]
-    specs = [spec_for(nodes[t]["params"]) for t in nodes[mid]["tools"]]
+    specs = [spec_of(nodes[t]) for t in nodes[mid]["tools"]]
     memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
     limit = int(p.get("context", 8192))
     messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
@@ -266,7 +302,7 @@ def ask_why(graph: dict, state: dict, *, provider_for: Callable[[dict], Provider
     nodes = plan["nodes"]
     mid = state["brick"]
     p = nodes[mid]["params"]
-    specs = [spec_for(nodes[t]["params"]) for t in nodes[mid]["tools"]]
+    specs = [spec_of(nodes[t]) for t in nodes[mid]["tools"]]
     memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
     messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
                                    limit=int(p.get("context", 8192)))

@@ -61,6 +61,21 @@ TEMPLATES = [
         "expect": {"contains_any": ["museum"], "must_call": ["get_weather"]},
     },
     {
+        "id": "specialist", "name": "Ask a specialist", "subtitle": "A model can ask another model",
+        "description": "A day planner that can't check the weather itself, so it asks a weather expert: a second model "
+                       "with its own tool. The expert starts fresh and knows only what it was asked.",
+        "instructions": "You help people plan their day. You can't check the weather yourself: ask weather_expert. "
+                        "Answer in one or two sentences.",
+        "task": "I'm in Lisbon on Saturday. Should I plan the beach or the museum?",
+        "specialist": {"name": "weather_expert",
+                       "description": "Knows the weather anywhere. Ask it in plain words: it looks the forecast "
+                                           "up and tells you what it means.",
+                       "instructions": "You are a weather expert. Look the forecast up with get_weather, then say "
+                                       "in one sentence what it means for the plan you were asked about.",
+                       "tools": ["get_weather"]},
+        "expect": {"contains_any": ["museum"], "must_call": ["weather_expert"]},
+    },
+    {
         "id": "pricing", "name": "Ten answers", "subtitle": "It doesn't take the same path twice",
         "description": "A price question with a calculator to hand. Run it ten times: some runs use the calculator, "
                        "some work it out in their head.",
@@ -90,6 +105,17 @@ def graph_for(t: dict) -> dict:
     ]
     edges = [edge("task", "next", "model", "in"), edge("memory", "out", "model", "memory"),
              edge("model", "answer", "stop", "in")]
+    if "specialist" in t:
+        # the specialist sits where a tool would, with its own tool further right
+        sp = t["specialist"]
+        nodes.append(node("expert", "Specialist", X_MODEL + 420, Y_MODEL - 20, instructions=sp["instructions"],
+                          name=sp["name"], description=sp["description"]))
+        edges.append(edge("model", "tools", "expert", "asked"))
+        for i, name in enumerate(sp["tools"]):
+            nodes.append(node(f"tool-{name}", "Tool", X_MODEL + 800, Y_MODEL - 20 + i * 230, name=name, source="built-in",
+                              builtin=name, **TOOLS[name]))
+            edges.append(edge("expert", "tools", f"tool-{name}", "in"))
+        return {"nodes": nodes, "edges": edges}
     n = len(t["tools"])
     for i, name in enumerate(t["tools"]):
         y = Y_MODEL + 20 if n == 1 else Y_MODEL - 110 + i * 230

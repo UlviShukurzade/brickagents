@@ -3,7 +3,7 @@
 The catalog is sent to the editor, which builds its palette, settings forms and
 wiring rules from it. Ports are typed:
   flow    the run moves along it (Task → Model → Stop, a Router's ways out, …)
-  tools   a Model asks a Tool for something; the result always comes back to that Model
+  tools   a Model asks a Tool (or a Specialist) for something; the answer always comes back to that Model
   memory  a Memory brick decides what of the history a Model is sent
 """
 
@@ -67,22 +67,29 @@ register(Kind(
     [P("task", "longtext", "", "The task", "The words the agent gets as its first message.")],
     [Port("next", "out", "flow", "bottom")], singleton=True))
 
+def model_params(instructions_help: str) -> list[Param]:
+    """What a model needs: where it runs, which one, its instructions and how it answers. Model and Specialist share them."""
+    return [
+        P("provider", "choice", "lmstudio", "Runs on", "Where the model runs. LM Studio and Ollama run on this computer.",
+          choices=PROVIDERS),
+        P("model", "text", "qwen/qwen3.5-4b", "Model", "The model's name in that app, for example qwen/qwen3.5-4b."),
+        P("instructions", "longtext", "", "Instructions", instructions_help),
+        P("thinking", "bool", False, "Thinks first",
+          "Lets the model write to itself before it acts. Slower, and on small models it can even skip a tool it needed."),
+        P("temperature", "float", 0.7, "Temperature",
+          "How much it varies. 0 picks the most likely word every time; higher values vary more between runs.",
+          min=0, max=2),
+        P("context", "int", 8192, "Context limit",
+          "How many tokens it can be sent at once. Anything beyond this has to be cut.", min=512, max=262144),
+    ]
+
+
 register(Kind(
     "Model", "Model", "#f4834a",
     "The language model. Each turn it reads everything it is sent and decides one thing: ask for a tool, or answer.",
-    [P("provider", "choice", "lmstudio", "Runs on", "Where the model runs. LM Studio and Ollama run on this computer.",
-       choices=PROVIDERS),
-     P("model", "text", "qwen/qwen3.5-4b", "Model", "The model's name in that app, for example qwen/qwen3.5-4b."),
-     P("instructions", "longtext", "", "Instructions",
-       "The standing instructions it reads before everything else, on every turn."),
-     P("thinking", "bool", False, "Thinks first",
-       "Lets the model write to itself before it acts. Slower, and on small models it can even skip a tool it needed."),
-     P("temperature", "float", 0.7, "Temperature",
-       "How much it varies. 0 picks the most likely word every time; higher values vary more between runs.",
-       min=0, max=2),
-     P("context", "int", 8192, "Context limit",
-       "How many tokens it can be sent at once. Anything beyond this has to be cut.", min=512, max=262144)],
-    [Port("in", "in", "flow", "top", many=True), Port("memory", "in", "memory", "left"),
+    model_params("The standing instructions it reads before everything else, on every turn."),
+    [Port("in", "in", "flow", "top", many=True),
+     Port("memory", "in", "memory", "left"),
      Port("tools", "out", "tools", "right", "asks for a tool", many=True),
      Port("answer", "out", "flow", "bottom", "answer")]))
 
@@ -103,6 +110,17 @@ register(Kind(
      P("changes_things", "bool", False, "Changes things",
        "On for tools that do something in the world, like sending a message. They are faked in a dry run.")],
     [Port("in", "in", "tools", "left", many=True)]))
+
+register(Kind(
+    "Specialist", "Specialist", "#e6c14f",
+    "Another model that a Model can ask, like a tool (often called a sub-agent). It starts fresh with only the request, "
+    "works with its own tools, and its answer goes back to the model that asked.",
+    [P("name", "text", "expert", "Name", "The name it's asked by, like weather_expert."),
+     P("description", "longtext", "", "What it's good at",
+       "The model that asks it only knows it from this, like any tool. Change it and you change when it gets asked."),
+     *model_params("Its own standing instructions. It never sees the instructions of the model that asks it.")],
+    [Port("asked", "in", "tools", "left", "asked like a tool", many=True),
+     Port("tools", "out", "tools", "right", "asks for a tool", many=True)]))
 
 register(Kind(
     "Memory", "Memory", "#ee6aa7",

@@ -27,43 +27,60 @@ def _entry(hist: list[dict], message: str | None) -> None:
 def state_before(events: list[dict], turn: int, first_model: str) -> dict:
     """Everything the runner knew just before turn `turn`'s model call.
 
-    Returns {brick, histories, called, prefix}: the model brick that takes turn `turn`, every model's
-    history, the tools used so far, and the events before that turn (to show as replayed).
+    Returns {brick, histories, called, asked, prefix}: the model brick that takes turn `turn`, every
+    history (by thread: a model's own, or one call of a specialist), the tools used so far, how often
+    each specialist was asked, and the events before that turn (to show as replayed).
     """
     start = next((e for e in events if e["type"] == "run_started"), None)
     if start is None:
         raise ForkError("This run has no start, so it can't be run again from a turn.")
     histories: dict[str, list[dict]] = {}
     called: list[str] = []
+    asked: dict[str, int] = {}
     message = start.get("task_text", "")
     current: str | None = None
     prefix: list[dict] = []
+
+    def thread_of(e: dict) -> str:
+        return e.get("thread") or e.get("brick") or first_model
+
     for e in events:
         kind = e["type"]
         if kind in ("run_started", "run_finished"):
             continue
         if kind in ("step_started", "sent") and e.get("node", "model") == "model" and e.get("turn") == turn:
+            if e.get("parent"):
+                raise ForkError("Running again from inside a specialist isn't possible yet. "
+                                "Pick a turn of the model that asked it.")
             brick = e.get("brick") or first_model
-            if brick != current:
-                _entry(histories.setdefault(brick, []), message)
-            return {"brick": brick, "histories": histories, "called": called, "prefix": prefix}
+            if thread_of(e) != current:
+                _entry(histories.setdefault(thread_of(e), []), message)
+            return {"brick": brick, "histories": histories, "called": called, "asked": asked, "prefix": prefix}
         prefix.append(e)
         if kind == "sent":
-            brick = e.get("brick") or first_model
-            if brick != current:                  # the run has reached a model: a new visit
-                _entry(histories.setdefault(brick, []), message)
-                current = brick
+            t = thread_of(e)
+            if t != current:                  # the run has reached a model: a new visit, or a specialist's fresh start
+                if e.get("asked") is not None and t not in histories:
+                    histories[t] = [{"role": "user", "content": e["asked"]}]
+                    sid = e.get("brick") or ""
+                    asked[sid] = max(asked.get(sid, 0), int(t.rsplit("#", 1)[-1]) if "#" in t else 1)
+                else:
+                    _entry(histories.setdefault(t, []), message)
+                current = t
         elif kind == "model_call_finished":
-            hist = histories.setdefault(current or first_model, [])
+            t = thread_of(e) if e.get("thread") else (current or first_model)
+            hist = histories.setdefault(t, [])
             calls = e.get("tool_calls") or []
             hist.append({"role": "assistant", "content": e.get("text", ""),
                          **({"tool_calls": [{"id": c["id"], "name": c["name"], "arguments": c["arguments"]} for c in calls]}
                             if calls else {})})
-            if not calls:
+            if not calls and not e.get("parent"):
                 message = e.get("text", "")
         elif kind == "tool_called":
-            histories.setdefault(current or first_model, []).append(
+            t = e.get("thread") or current or first_model
+            histories.setdefault(t, []).append(
                 {"role": "tool", "tool_call_id": e["id"], "name": e["name"], "content": e["result"]})
+            current = t                        # after a specialist answers, the asking model goes on
             if e.get("valid", True):
                 called.append(e["name"])
     raise ForkError(f"This run has no turn {turn}.")

@@ -12,7 +12,7 @@ def test_catalog_and_templates():
     kinds = client.get("/api/catalog").json()["kinds"]
     assert kinds[0]["type"] == "Task"
     ts = client.get("/api/templates").json()
-    assert [t["id"] for t in ts] == ["bookshop", "weather", "pricing"]
+    assert [t["id"] for t in ts] == ["bookshop", "weather", "specialist", "pricing"]
     assert all(t["recorded"] for t in ts)
     rec = client.get("/api/templates/pricing/recordings").json()
     assert rec[0]["runs"][0]["events"][0]["type"] == "run_started"

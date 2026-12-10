@@ -1,6 +1,7 @@
 // The event log, as the backend writes it (backend/brickagents/events.py). Keep the two in step.
 
-type Base = { seq: number; t: number; brick?: string | null; replayed?: boolean; edited?: boolean }
+// thread: whose history a step belongs to (a model's own, or one call of a specialist); parent: inside a specialist, the call that asked it
+type Base = { seq: number; t: number; brick?: string | null; thread?: string | null; parent?: string | null; replayed?: boolean; edited?: boolean }
 
 export type Part = { kind: PartKind; label: string; text: string; tokens: number }
 export type PartKind = 'instructions' | 'tools' | 'task' | 'user' | 'history' | 'tool_result'
@@ -25,7 +26,7 @@ export type RunStarted = Base & {
   edits?: { index: number; text: string }[]
 }
 export type StepStarted = Base & { type: 'step_started'; node: 'model' | 'tool'; turn: number; tool?: string | null }
-export type Sent = Base & { type: 'sent'; turn: number; parts: Part[]; cut?: Part[]; limit: number; est_tokens: number }
+export type Sent = Base & { type: 'sent'; turn: number; parts: Part[]; cut?: Part[]; limit: number; est_tokens: number; asked?: string }
 export type ModelCallFinished = Base & {
   type: 'model_call_finished'
   turn: number
