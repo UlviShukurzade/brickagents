@@ -8,21 +8,11 @@ recording: no model is called, and the same run comes out again, step for step.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import asdict
 
 from . import db
 from .providers import Provider, Reply
-
-KEY_VERSION = 1
-
-
-def request_key(who: dict, messages: list[dict], tools: list[dict], *, temperature, seed, context, draw: int) -> str:
-    canonical = json.dumps({"v": KEY_VERSION, "who": who, "messages": messages, "tools": tools,
-                            "temperature": temperature, "seed": seed, "context": context},
-                           sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(f"{canonical}|draw={draw}".encode()).hexdigest()
+from .runtime.keys import KEY_VERSION, request_key  # noqa: F401 - the key lives where exports can copy it
 
 
 class Cached(Provider):

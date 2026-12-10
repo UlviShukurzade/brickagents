@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import re
 import time
 from typing import Callable
 
@@ -19,31 +18,12 @@ from ..graph import compile_plan
 from ..providers import Provider, ProviderError, for_model
 from . import context
 from .checks import check
-from .tools import check_args, run_tool, spec_for
+from .rules import looks_like_text_tool_call, route_for, spec_of, specialist_spec  # noqa: F401
+from .tools import check_args, run_tool
 
 Emit = Callable[..., dict]
 AskHuman = Callable[[str, str], bool]        # (brick id, what to show) -> approved?
 PartialFn = Callable[[str, int, str, str], None]   # (brick, turn, new text, new thinking)
-
-
-def looks_like_text_tool_call(text: str, names: list[str]) -> bool:
-    """A model that writes the tool call as plain text instead of making it (a common small-model failure)."""
-    if "<tool_call>" in text or "<|tool_call" in text:
-        return True
-    return any(re.search(r'"name"\s*:\s*"%s"' % re.escape(n), text) for n in names)
-
-
-def route_for(params: dict, text: str) -> str:
-    """A Router's rule: the first way out whose words appear in the message, else 'otherwise'."""
-    low = (text or "").lower()
-    for line in str(params.get("routes", "")).splitlines():
-        name, _, words = line.partition(":")
-        name = name.strip()
-        if not name or name == "otherwise":
-            continue
-        if any(w.strip().lower() and w.strip().lower() in low for w in words.split(",")):
-            return name
-    return "otherwise"
 
 
 class Stopped(Exception):
@@ -54,25 +34,12 @@ class TurnLimit(Exception):
     pass
 
 
-def specialist_spec(params: dict) -> dict:
-    """How a model that asks a specialist is told about it: like any tool, with one input, the request."""
-    return {"name": str(params.get("name", "")), "description": str(params.get("description", "")),
-            "parameters": {"type": "object", "properties": {"request": {
-                "type": "string", "description": "What you need it to do, in your own words. It knows nothing else."}},
-                "required": ["request"]}}
-
-
-def spec_of(node: dict) -> dict:
-    """How a model is told about one of its tools: a Tool, or a Specialist."""
-    return specialist_spec(node["params"]) if node["type"] == "Specialist" else spec_for(node["params"])
-
-
 class Runner:
     def __init__(self, graph: dict, *, emit: Emit, task: str | None = None, draw: int = 1, dry_run: bool = True,
                  ask_human: AskHuman | None = None, stopped: Callable[[], bool] = lambda: False,
                  partial: PartialFn | None = None, provider_for: Callable[[dict], Provider] = for_model,
                  wrap: Callable[[Provider], Provider] = lambda p: p, expect: dict | None = None,
-                 resume: dict | None = None):
+                 resume: dict | None = None, now: str | None = None):
         self.plan = compile_plan(graph)
         self.graph = graph
         self.nodes = self.plan["nodes"]
@@ -93,6 +60,7 @@ class Runner:
         self.called: list[str] = []
         self.asked: dict[str, int] = {}          # how many times each specialist has been asked
         self.started = dt.datetime.now(dt.timezone.utc)
+        self.now = now or self.started.strftime("%A, %H:%M")      # what the clock tool says
 
     # ------------------------------------------------------------ helpers
     def provider(self, mid: str) -> Provider:
@@ -242,8 +210,7 @@ class Runner:
                     valid = True
                     self.called.append(c["name"])
                 else:
-                    result, dry = run_tool(self.nodes[tid]["params"], args, dry_run=self.dry_run,
-                                           now=self.started.strftime("%A, %H:%M"))
+                    result, dry = run_tool(self.nodes[tid]["params"], args, dry_run=self.dry_run, now=self.now)
                     valid = True
                     self.called.append(c["name"])
                     self.totals["dry"] += int(dry)
