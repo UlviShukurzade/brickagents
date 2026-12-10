@@ -166,8 +166,8 @@ class Suite:
                 if j.status == "done" and j.id not in self.judged:
                     with j.lock:
                         events = list(j.events)
-                    self.judged[j.id] = testing.classify(events, test["checks"], done=True)
-                verdict = self.judged.get(j.id) or {"passed": None, "group": None, "turn": None, "why": ""}
+                    self.judged[j.id] = testing.classify(events, test["checks"], done=True, graph=j.graph)
+                verdict = self.judged.get(j.id) or {"passed": None, "group": None, "turn": None, "brick": None, "why": ""}
                 runs.append({"run_id": j.id, "draw": j.draw, "status": j.status, **verdict})
             out.append({"test": test["id"], "design": self.design, "at": time.time(), "runs": runs,
                         **testing.summary(runs)})

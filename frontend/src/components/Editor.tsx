@@ -276,6 +276,17 @@ function Canvas() {
     return () => clearTimeout(t)
   }, [project?.id, fitView])
 
+  // a brick asked for from elsewhere (the Test tab, the overview): bring it into view
+  const focus = useStore((s) => s.focus)
+  useEffect(() => {
+    if (!focus) return
+    const t = setTimeout(() => {
+      fitView({ nodes: [{ id: focus.id }], padding: 1.2, maxZoom: 1, duration: 300 })
+      useStore.setState({ focus: null }) // once: coming back to the Build tab later doesn't jump to it again
+    }, 120)
+    return () => clearTimeout(t)
+  }, [focus, fitView])
+
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement).closest('input, textarea, select, [contenteditable]')) return

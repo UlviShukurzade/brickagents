@@ -29,12 +29,12 @@ def run(script, checks=BOOK, graph=None):
 
 def test_a_right_run_passes():
     r = run([Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC]), Reply(text="That's 22.08... no, 22.49.")])
-    assert r == {"passed": True, "group": None, "turn": None, "why": "Right."}
+    assert r == {"passed": True, "group": None, "turn": None, "brick": None, "why": "Right."}
 
 
 def test_answering_without_a_tool_is_no_tool_at_the_turn_it_answered():
     r = run([Reply(text="About 25 euros.")])
-    assert (r["passed"], r["group"], r["turn"]) == (False, "no_tool", 1)
+    assert (r["passed"], r["group"], r["turn"], r["brick"]) == (False, "no_tool", 1, "model")
     assert r["why"] == "It answered without using search_shelf."
 
 
@@ -45,29 +45,30 @@ def test_a_call_written_as_text_says_so():
 
 def test_the_wrong_answer_is_pinned_to_the_final_turn():
     r = run([Reply(tool_calls=[SEARCH]), Reply(text="It costs 25.98.")])
-    assert (r["group"], r["turn"]) == ("wrong_answer", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("wrong_answer", 2, "model")
     assert r["why"] == "The answer doesn't contain 22.49. It said “It costs 25.98.”"
 
 
 def test_a_banned_tool_is_the_wrong_tool_at_the_turn_it_was_used():
     r = run([Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC]), Reply(text="22.49")],
             checks={**BOOK, "must_not_call": ["calculator"]})
-    assert (r["group"], r["turn"]) == ("wrong_tool", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("wrong_tool", 2, "model")   # the model chose it
 
 
 def test_asking_again_and_again_is_looped_and_otherwise_the_limit():
     r = run([Reply(tool_calls=[SEARCH])])
-    assert (r["group"], r["turn"]) == ("looped", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("looped", 2, "model")
     assert r["why"] == 'It asked for search_shelf(query: "Dune") again and again: 8 times with the same inputs.'
     g = shop()
     next(n for n in g["nodes"] if n["type"] == "Stop")["params"]["max_turns"] = 2
     r = run([Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC])], graph=g)
-    assert (r["group"], r["turn"]) == ("limit", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("limit", 2, "stop")     # the Stop brick holds the limit
 
 
 def test_too_many_turns_for_the_test():
     r = run([Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC]), Reply(text="22.49")], checks={**BOOK, "max_turns": 2})
     assert (r["passed"], r["group"]) == (False, "limit") and r["why"] == "It took 3 turns; the test allows 2."
+    assert r["brick"] == "model"      # the test's own limit is on no brick: it goes on the model that took the turns
 
 
 def test_exact_answers_ignore_case_spacing_and_the_full_stop():
@@ -82,6 +83,7 @@ def test_a_broken_run_is_neither_right_nor_wrong():
     events = run_to_list(shop(), provider_for=lambda p: Down({}), expect=BOOK)
     r = classify(events, BOOK)
     assert (r["passed"], r["group"]) == (None, "broke") and "isn't running" in r["why"]
+    assert r["brick"] == "model"
 
 
 def test_summary_marks_flaky_tests():
@@ -184,7 +186,7 @@ def test_no_tool_points_at_the_model_that_had_tools():
     events = run_to_list(g, provider_for=lambda p: Scripted({1: [Reply(text="Two Dunes, please price them."),
                                                                   Reply(text="About 25 euros.")]}), expect=BOOK)
     r = classify(events, BOOK)
-    assert (r["group"], r["turn"]) == ("no_tool", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("no_tool", 2, "model")      # not "first", which had no tools
 
 
 def test_a_local_specialist_makes_the_run_local():
@@ -211,7 +213,7 @@ def test_a_loop_is_one_call_made_three_times_not_any_repeats():
 def test_wrong_inputs_are_their_own_group_at_the_turn_it_tried():
     bad = {"name": "search_shelf", "arguments": {"title": "Dune"}}
     r = run([Reply(tool_calls=[bad]), Reply(tool_calls=[bad]), Reply(text="About 25.")])
-    assert (r["group"], r["turn"]) == ("bad_input", 1)
+    assert (r["group"], r["turn"], r["brick"]) == ("bad_input", 1, "tool-search_shelf")   # the tool that refused
     assert r["why"] == "It asked for search_shelf(title: \"Dune\"), but missing the input 'query', so the tool never ran."
 
 
@@ -317,3 +319,71 @@ def test_a_specialist_nothing_asks_doesnt_change_where_the_run_goes():
     next(n for n in g["nodes"] if n["type"] == "Model")["params"]["provider"] = "openai"
     g["nodes"].append({"id": "lonely", "type": "Specialist", "params": {"provider": "lmstudio", "model": "x", "name": "lonely"}})
     assert slots_for(g) is _SLOTS["cloud"]
+
+
+def test_each_failure_lands_on_the_brick_it_went_wrong_on():
+    # two Stops: the lower limit ends the run, so that Stop gets it
+    g = shop()
+    g["nodes"].append({"id": "stop2", "type": "Stop", "position": {"x": 0, "y": 0}, "params": {"max_turns": 3}})
+    g["edges"].append({"id": "x", "source": "model", "sourceHandle": "answer", "target": "stop2", "targetHandle": "in"})
+    events = run_to_list(g, provider_for=lambda p: Scripted({1: [Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC])]}),
+                         expect=BOOK)
+    assert classify(events, BOOK, graph=g)["brick"] == "stop2"
+    assert classify(events, BOOK)["brick"] is None        # without the design, two Stops can't be told apart
+
+    # a specialist going round in circles: on the specialist, not on the model that asked it
+    from test_specialists import ASK, Two, design
+    g = design()
+    loop = Reply(tool_calls=[{"name": "get_weather", "arguments": {"city": "Lisbon", "day": "Saturday"}}])
+    events = run_to_list(g, provider_for=lambda p: Two([ASK, Reply(text="Museum.")], [loop]),
+                         expect={"contains_any": ["museum"]})
+    r = classify(events, {"contains_any": ["museum"]}, graph=g)
+    assert (r["group"], r["brick"]) == ("looped", "expert")
+
+
+def test_a_test_run_says_where_each_try_went_wrong():
+    from brickagents.jobs import Suite
+
+    class J:
+        def __init__(self, events, graph):
+            import threading
+            self.id, self.draw, self.status, self.events, self.graph, self.lock = "j1", 1, "done", events, graph, threading.Lock()
+
+    class B:
+        def __init__(self, jobs):
+            self.jobs = jobs
+
+    g = shop()
+    next(n for n in g["nodes"] if n["type"] == "Stop")["params"]["max_turns"] = 2
+    events = run_to_list(g, provider_for=lambda p: Scripted({1: [Reply(tool_calls=[SEARCH]), Reply(tool_calls=[CALC])]}),
+                         expect=BOOK)
+    suite = Suite(None, "d", [{"id": "t1", "checks": BOOK}], [B([J(events, g)])])
+    (res,) = suite.results()
+    assert (res["runs"][0]["group"], res["runs"][0]["brick"]) == ("limit", "stop")
+
+
+def test_a_specialists_own_tool_left_unused_lands_on_the_specialist():
+    from test_specialists import ASK, Two, design
+    g = design()
+    checks = {"contains_any": ["museum"], "must_call": ["get_weather"]}
+    events = run_to_list(g, provider_for=lambda p: Two([ASK, Reply(text="Museum.")], [Reply(text="Sunny, go to the beach.")]),
+                         expect=checks)
+    r = classify(events, checks, graph=g)
+    assert (r["group"], r["brick"]) == ("wrong_tool", "expert")   # the planner did ask; the expert never looked it up
+
+
+def test_a_model_that_cant_be_reached_breaks_on_its_own_brick():
+    from test_specialists import PLANNER, Two, design
+    g = design()
+
+    def no_key(name):
+        def provider_for(p):
+            if p.get("name") == name or (name == "model" and not p.get("name")):
+                raise providers.ProviderError("There's no API key for that provider.")
+            return Two(PLANNER, [Reply(text="Rain.")])
+        return provider_for
+
+    for who, brick in (("weather_expert", "expert"), ("model", "model")):
+        events = run_to_list(g, provider_for=no_key(who), expect={"contains_any": ["museum"]})
+        r = classify(events, {"contains_any": ["museum"]}, graph=g)
+        assert (r["group"], r["brick"]) == ("broke", brick), who

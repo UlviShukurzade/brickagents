@@ -62,7 +62,8 @@ export type Project = {
 export type TestChecks = { contains_any?: string[]; exact?: string; must_call?: string[]; must_not_call?: string[]; max_turns?: number | null }
 export type Test = { id: string; name: string; task: string; checks: TestChecks; created?: number }
 export type FailGroup = 'broke' | 'looped' | 'limit' | 'wrong_tool' | 'bad_input' | 'no_tool' | 'wrong_answer'
-/** One try of a test: passed is null while it runs, and when it broke or was stopped. turn: where it went wrong. */
+/** One try of a test: passed is null while it runs, and when it broke or was stopped.
+ * turn and brick: where it went wrong (brick is missing in results saved before tries said so). */
 export type TestTry = {
   run_id: string
   draw: number
@@ -70,6 +71,7 @@ export type TestTry = {
   passed: boolean | null
   group: FailGroup | null
   turn: number | null
+  brick?: string | null
   why: string
 }
 export type TestResult = {

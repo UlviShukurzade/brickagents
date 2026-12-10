@@ -4,12 +4,14 @@ A test is {id, name, task, checks}. The checks are the ones in runtime/checks.py
 contains_any, exact, must_call, must_not_call, max_turns.
 
 classify() reads one run's events and says whether it passed and, if not, which group
-the failure belongs to and the turn where it went wrong, so the editor can open the run there.
+the failure belongs to, the turn where it went wrong and the brick it went wrong on, so the editor
+can open the run there and mark the brick on the canvas.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 
@@ -71,9 +73,47 @@ def _error(c: dict) -> str:
     return str(c.get("result", "")).removeprefix("Error: ")
 
 
-def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
-    """{passed, group, turn, why} for one run. passed is None while it runs, and when it broke or was stopped.
-    done: the run has ended (a run stopped while waiting for its turn ends with no events at all)."""
+def _asker(events: list[dict], call: dict) -> str | None:
+    """The brick of the model that asked for this tool call: the latest turn before it that made the call."""
+    before = [e for e in events if e["type"] == "model_call_finished" and e.get("seq", 0) < call.get("seq", 0)]
+    for e in reversed(before):
+        if any(c.get("id") == call.get("id") for c in e.get("tool_calls") or []):
+            return e.get("brick")
+    same = [e for e in before if e.get("thread") == call.get("thread")]
+    return (same or before or [{}])[-1].get("brick")
+
+
+def _offered(events: list[dict], name: str) -> str | None:
+    """The first model (or specialist) that was sent a tool called `name` and so could have used it."""
+    for e in events:
+        if e["type"] == "sent" and not e.get("purpose"):
+            for part in e.get("parts") or []:
+                if part.get("kind") == "tools" and re.search(rf"(?m)^{re.escape(name)}\(", part.get("text") or ""):
+                    return e.get("brick")
+    return None
+
+
+def _limit_brick(events: list[dict], graph: dict | None) -> str | None:
+    """The Stop brick whose turn limit ended the run (the lowest limit, when there are several)."""
+    if graph:
+        stops = [n for n in graph.get("nodes", []) if n.get("type") == "Stop"]
+        if stops:
+            return min(stops, key=lambda n: int((n.get("params") or {}).get("max_turns", 8)))["id"]
+    start = next((e for e in events if e["type"] == "run_started"), {})
+    stops = [i for i, b in (start.get("bricks") or {}).items() if b.get("type") == "Stop"]
+    return stops[0] if len(stops) == 1 else None
+
+
+def classify(events: list[dict], checks: dict, done: bool = False, graph: dict | None = None) -> dict:
+    """{passed, group, turn, brick, why} for one run. passed is None while it runs, and when it broke or was stopped.
+    brick: the brick it went wrong on (a choice goes on the model that made it; refused inputs on the tool;
+    a turn limit on its Stop brick; a Check that never passed on the Check).
+    done: the run has ended (a run stopped while waiting for its turn ends with no events at all).
+    graph: the design it ran, to find the Stop brick that holds the turn limit."""
+    return {"brick": None, **_classify(events, checks, done, graph)}
+
+
+def _classify(events: list[dict], checks: dict, done: bool, graph: dict | None) -> dict:
     end = next((e for e in reversed(events) if e["type"] == "run_finished"), None)
     if end is None:
         why = "Stopped before it started." if done else "Still running."
@@ -93,8 +133,10 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
         return {"passed": None, "group": None, "turn": None, "why": "Stopped before it finished."}
     if stop == "error":
         err = next((e for e in events if e["type"] == "error"), {})
+        # the brick whose model call broke: the last one sent a request
+        sent = [e for e in events if e["type"] == "sent" and e.get("seq", 0) < err.get("seq", 1e18)]
         return {"passed": None, "group": "broke", "turn": err.get("turn") or turns or None,
-                "why": _short(err.get("message") or "It broke.", 220)}
+                "brick": sent[-1].get("brick") if sent else None, "why": _short(err.get("message") or "It broke.", 220)}
 
     verdict = check(checks, answer if stop == "answered" else None, called, turns)
     if stop == "answered" and verdict["passed"]:
@@ -114,7 +156,8 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
             if not c.get("valid", True):
                 why = (f"It asked for {_call(c)} again and again: {len(loop)} times, refused each time "
                        f"({_error(c)}).")
-            return {"passed": False, "group": "looped", "turn": loop[1].get("turn"), "why": why}
+            return {"passed": False, "group": "looped", "turn": loop[1].get("turn"), "brick": _asker(events, loop[1]),
+                    "why": why}
         most = turns if stop == "turn_limit" else checks["max_turns"]
         said = [e for e in events if e["type"] == "user_said"]
         if stop == "turn_limit" and said:      # a Conversation: the limit is for each message
@@ -124,18 +167,21 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
         else:
             why = (f"It was still going after {turns} turns, the most the Stop brick allows." if stop == "turn_limit"
                    else f"It took {turns} turns; the test allows {most}.")
-        return {"passed": False, "group": "limit", "turn": turns, "why": why}
+        # the Stop brick's limit; a test's own limit isn't on any brick, so that goes on the model that took the turns
+        brick = _limit_brick(events, graph) if stop == "turn_limit" else (replies[-1].get("brick") if replies else None)
+        return {"passed": False, "group": "limit", "turn": turns, "brick": brick, "why": why}
 
     if stop == "check_failed":
         last_check = next((e for e in reversed(events) if e["type"] == "checked"), {})
         mine = [e for e in own if e["type"] == "model_call_finished"]
         return {"passed": False, "group": "wrong_answer", "turn": (mine[-1] if mine else {}).get("turn"),
+                "brick": last_check.get("brick"),
                 "why": f"Its answer never passed the Check ({times(last_check.get('fails', 0))}): "
                        f"{str(last_check.get('reason', '')).rstrip('.')}."}
 
     banned = [c for c in calls if c.get("name") in (checks.get("must_not_call") or [])]
     if banned:
-        return {"passed": False, "group": "wrong_tool", "turn": banned[0].get("turn"),
+        return {"passed": False, "group": "wrong_tool", "turn": banned[0].get("turn"), "brick": _asker(events, banned[0]),
                 "why": f"It used {_call(banned[0])}, which the test says it shouldn't."}
 
     last = replies[-1] if replies else {}
@@ -148,36 +194,38 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
         # it did ask for the tool, but with inputs the tool doesn't take, so it never ran
         tried = [e for e in refused if e.get("name") in missing]
         if tried:
-            return {"passed": False, "group": "bad_input", "turn": tried[0].get("turn"),
+            return {"passed": False, "group": "bad_input", "turn": tried[0].get("turn"), "brick": tried[0].get("brick"),
                     "why": f"It asked for {_call(tried[0])}, but {_error(tried[0])}, so the tool never ran."}
         gone = [e for e in unknown if e.get("name") in missing]
         if gone:
-            return {"passed": False, "group": "wrong_tool", "turn": gone[0].get("turn"),
+            return {"passed": False, "group": "wrong_tool", "turn": gone[0].get("turn"), "brick": _asker(events, gone[0]),
                     "why": f"The test wants {gone[0].get('name')}, but the design has no tool by that name any more."}
         if not calls and unknown:
-            return {"passed": False, "group": "wrong_tool", "turn": unknown[0].get("turn"),
+            return {"passed": False, "group": "wrong_tool", "turn": unknown[0].get("turn"), "brick": _asker(events, unknown[0]),
                     "why": f"It asked for {unknown[0].get('name')}, which isn't one of its tools."}
         if not calls and refused:
-            return {"passed": False, "group": "wrong_tool", "turn": refused[0].get("turn"),
+            return {"passed": False, "group": "wrong_tool", "turn": refused[0].get("turn"), "brick": _asker(events, refused[0]),
                     "why": f"It never asked for {' or '.join(missing)}. It asked for {_call(refused[0])} instead, "
                            f"and {_error(refused[0])}, so that didn't run either."}
         if not calls:
             why = (f"It wrote the call to {missing[0]} out as text instead of making it, so nothing ran." if as_text
                    else f"It answered without using {' or '.join(missing)}.")
-            return {"passed": False, "group": "no_tool", "turn": first_answer.get("turn"), "why": why}
+            return {"passed": False, "group": "no_tool", "turn": first_answer.get("turn"), "brick": first_answer.get("brick"),
+                    "why": why}
         used = sorted({c["name"] for c in calls})
         first = next((c for c in calls if not c.get("parent")), calls[0])
         return {"passed": False, "group": "wrong_tool", "turn": first.get("turn"),
+                "brick": _offered(events, missing[0]) or _asker(events, first),
                 "why": f"It used {', '.join(used)} but never {' or '.join(missing)}."}
 
     said = f"“{_short(answer)}”" if answer else "nothing"
     if not calls and as_text:
-        return {"passed": False, "group": "no_tool", "turn": first_answer.get("turn"),
+        return {"passed": False, "group": "no_tool", "turn": first_answer.get("turn"), "brick": first_answer.get("brick"),
                 "why": f"It wrote a tool call out as text instead of making it, so nothing ran. It said {said}"}
     # the test didn't ask for a tool, so a wrong answer is a wrong answer; say if it used none, as a clue
     reason = verdict["reasons"][0] if verdict["reasons"] else "the answer is wrong"
     clue = " without using a tool" if not calls and tool_turns else ""
-    return {"passed": False, "group": "wrong_answer", "turn": last.get("turn"),
+    return {"passed": False, "group": "wrong_answer", "turn": last.get("turn"), "brick": last.get("brick"),
             "why": f"{reason[0].upper()}{reason[1:]}. It said {said}{clue + '.' if clue else ''}"}
 
 

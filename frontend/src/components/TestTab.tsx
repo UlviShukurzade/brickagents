@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FailGroup, Test, TestChecks, TestResult, TestTry } from '../api'
-import { anyPaid, modelProblem, modelsKey, startText, useStore } from '../store'
+import { anyPaid, brickName, modelProblem, modelsKey, startText, useStore } from '../store'
 import { Field, Modal, Spinner } from './ui'
 
 /** The checks in plain words, like the backend's describe(). */
@@ -152,6 +152,8 @@ export default function TestTab() {
   const testCount = useStore((s) => s.project?.tests?.length ?? 0)
   const blocked = useBlocked(paidOk, testCount * 10)
   const paid = useStore((s) => anyPaid(modelsKey(s)))
+  const nodes = useStore((s) => s.nodes)
+  const kinds = useStore((s) => s.kinds)
   const { runTests, stopSuite, deleteTest, saveTest } = useStore.getState()
   if (!project) return null
 
@@ -179,7 +181,7 @@ export default function TestTab() {
       let g = failures.find((f) => f.group === x.group)
       if (!g) failures.push((g = { group: x.group, label: r.groups.find((y) => y.group === x.group)?.label ?? x.group, count: 0, items: [] }))
       g.count += 1
-      const same = g.items.find((it) => it.t.id === t.id && it.why === x.why)
+      const same = g.items.find((it) => it.t.id === t.id && it.why === x.why && (it.xs[0].brick ?? null) === (x.brick ?? null))
       if (same) same.xs.push(x)
       else g.items.push({ t, r, why: x.why, xs: [x] })
     }
@@ -299,6 +301,11 @@ export default function TestTab() {
                       </span>
                       <span className="tt-fail-why">{why}</span>
                     </button>
+                    {xs[0].brick && brickName(nodes, kinds, xs[0].brick) && (
+                      <button className="tt-fail-where" onClick={() => useStore.getState().showBrick(xs[0].brick!)} title="Show the brick it went wrong on, on the Build tab">
+                        On {brickName(nodes, kinds, xs[0].brick)} · show on the canvas
+                      </button>
+                    )}
                     {xs.length > 1 && (
                       <span className="tt-fail-dots">
                         {xs.map((x) => (

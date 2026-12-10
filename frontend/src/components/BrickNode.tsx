@@ -3,6 +3,7 @@ import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { dotClass, fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 import { argsText, historyParts, moveLabel, partBg, partsScaled, stopWords, turnsBefore, type ModelSeg, type ScaledPart, type Seg } from '../player'
 import type { PortSpec } from '../api'
+import { kindsOf, ofTries, staleWords, useFailures } from './failures'
 
 const SIDE = { top: Position.Top, bottom: Position.Bottom, left: Position.Left, right: Position.Right }
 
@@ -327,6 +328,14 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
   const checkSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'check') : undefined
   const odds = f?.ten && data.kind === 'Model' ? firstMoves(f, id) : '' // worked out once per frame
   const humanSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'waiting' || s.kind === 'human') : undefined
+  // the tests: how many of their tries went wrong on this brick
+  const fails = useFailures()
+  const here = tab === 'build' ? (fails.by[id] ?? []) : []
+  const failTitle = here.length
+    ? `${ofTries(here.length, fails.tries)} went wrong here:\n${kindsOf(here)
+        .map((k) => `• ${k.label} (${k.n})`)
+        .join('\n')}\n${staleWords(here) ? `${staleWords(here)}\n` : ''}Select the brick to see them and open each one.`
+    : ''
 
   return (
     <div
@@ -359,6 +368,11 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
         <Handle id="ret" type="source" position={Position.Left} className="handle hidden-port" style={{ top: '78%' }} isConnectable={false} />
       )}
       {state && <span className={`brick-flag ${state}`}>{state === 'error' ? '!' : '•'}</span>}
+      {here.length > 0 && (
+        <span className={`brick-fails ${here.every((x) => x.stale) ? 'stale' : ''}`} title={failTitle}>
+          ✕ {here.length} of {fails.tries}
+        </span>
+      )}
       <div className="b-body">
         <div className="b-kind">
           <span>{spec?.label ?? data.kind}</span>

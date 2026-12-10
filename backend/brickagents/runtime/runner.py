@@ -239,7 +239,6 @@ class Runner:
         memory = self.nodes[self.nodes[mid]["memory"]]["params"] if self.nodes[mid]["memory"] else None
         docs = self.nodes[self.nodes[mid]["knowledge"]]["params"] if self.nodes[mid].get("knowledge") else None
         pool = passages(docs.get("documents", "")) if docs else []
-        provider = self.provider(mid)
         where = {"brick": mid, "thread": thread, "parent": parent}
         first = True
         while True:
@@ -260,7 +259,7 @@ class Runner:
                       **({"found": [i for i, _ in found]} if found is not None else {}))
             first = False
             on_delta = (lambda t, th: self.partial(mid, turn, t, th)) if self.partial else None
-            r = provider.chat(messages, specs, temperature=p.get("temperature"), seed=self.draw,
+            r = self.provider(mid).chat(messages, specs, temperature=p.get("temperature"), seed=self.draw,
                               context=int(p.get("context", 8192)), on_delta=on_delta)
             calls = [{"id": f"call_{turn}_{i}", "name": c["name"], "arguments": c["arguments"]}
                      for i, c in enumerate(r.tool_calls)]

@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { api, type ForkSource, type ParamSpec, type TurnMessage } from '../api'
+import { api, type ForkSource, type ParamSpec, type TestTry, type TurnMessage } from '../api'
 import { EXPLAIN } from '../explain'
 import { argsText, partBg, partsScaled, TECH, type ModelSeg } from '../player'
-import { defaults, fmtTok, segBrick, selectFrame, useStore, type BrickNode } from '../store'
+import { brickName, defaults, fmtTok, segBrick, selectFrame, useStore, type BrickNode } from '../store'
 import WhyBox from './WhyBox'
+import { kindsOf, ofTries, staleWords, triesWord, useFailures, type Failure } from './failures'
 
 function NumberInput({ value, spec, onCommit }: { value: unknown; spec: ParamSpec; onCommit: (v: number) => void }) {
   const [draft, setDraft] = useState(String(value ?? ''))
@@ -118,6 +119,95 @@ function ParamField({ node, spec }: { node: BrickNode; spec: ParamSpec }) {
   )
 }
 
+/** The test tries that went wrong on this brick: by how, then by test and reason; each opens at its turn. */
+function FailsHere({ id }: { id: string }) {
+  const fails = useFailures()
+  const here = fails.by[id] ?? []
+  if (!here.length) return null
+  // one entry per test and way it went wrong: its first reason, and a dot for each try
+  const items: { key: string; f: Failure; xs: TestTry[] }[] = []
+  for (const f of here) {
+    const same = items.find((it) => it.f.t.id === f.t.id && it.f.x.group === f.x.group)
+    if (same) same.xs.push(f.x)
+    else items.push({ key: `${f.t.id}-${f.x.run_id}`, f, xs: [f.x] })
+  }
+  return (
+    <>
+      <div className="section-title">Where the tests went wrong here</div>
+      <p className="insp-text small muted">
+        {ofTries(here.length, fails.tries)} went wrong on this brick. {staleWords(here)} Click one to open the run at the turn where it went
+        wrong.
+      </p>
+      <div className="fails-here">
+        {kindsOf(here).map((k) => (
+          <div key={k.group}>
+            <div className="fails-kind">
+              <b>{k.label}</b> · {triesWord(k.n)}
+            </div>
+            {items
+              .filter((it) => it.f.x.group === k.group)
+              .map(({ key, f, xs }) => {
+                const turns = [...new Set(xs.map((x) => x.turn))]
+                return (
+                  <div key={key} className="tt-fail">
+                    <button className="tt-fail-open" onClick={() => useStore.getState().openTry(f.t, f.r, xs[0].run_id)} title="Open the run at the turn where it went wrong">
+                      <span className="tt-fail-head">
+                        {f.t.name} · {xs.length === 1 ? `try ${xs[0].draw}` : `${xs.length} tries`}
+                        {turns.length === 1 && turns[0] ? ` · turn ${turns[0]}` : ''}
+                      </span>
+                      <span className="tt-fail-why">{f.x.why}</span>
+                    </button>
+                    {xs.length > 1 && (
+                      <span className="tt-fail-dots">
+                        {xs.map((x) => (
+                          <button key={x.run_id} className={`tdot small ${x.passed === false ? 'bad' : 'broke'}`} title={`Try ${x.draw}: ${x.why}`} aria-label={`Open try ${x.draw}`} onClick={() => useStore.getState().openTry(f.t, f.r, x.run_id)} />
+                        ))}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+          </div>
+        ))}
+      </div>
+    </>
+  )
+}
+
+/** On the overview: which bricks the tests went wrong on. */
+function FailsOverview() {
+  const fails = useFailures()
+  const nodes = useStore((s) => s.nodes)
+  const kinds = useStore((s) => s.kinds)
+  const where = Object.entries(fails.by)
+    .map(([id, fs]) => ({ id, name: brickName(nodes, kinds, id), n: fs.length }))
+    .filter((w) => w.name)
+    .sort((a, b) => b.n - a.n)
+  if (!where.length && !fails.unplaced) return null
+  return (
+    <>
+      <div className="section-title">Where the tests went wrong</div>
+      {where.length > 0 && (
+        <p className="insp-text small">
+          Of {fails.tries} tries{fails.stale === 'all' ? ' (before your latest edits)' : ''},{' '}
+          {where.map((w, i) => (
+            <span key={w.id}>
+              {i > 0 && (i === where.length - 1 ? ' and ' : ', ')}
+              {w.n}
+              {i === 0 ? ' went wrong on ' : ' on '}
+              <button className="tt-fail-where" onClick={() => useStore.getState().showBrick(w.id)}>
+                {w.name}
+              </button>
+            </span>
+          ))}
+          . The red marks on the canvas show where.{fails.stale === 'some' ? ' Some tests ran before your latest edits.' : ''}
+        </p>
+      )}
+      {fails.unplaced > 0 && <p className="insp-text small muted">Run the tests again to see where the older results went wrong.</p>}
+    </>
+  )
+}
+
 function NodeInspector({ node }: { node: BrickNode }) {
   const spec = useStore((s) => s.kinds[node.data.kind])
   const report = useStore((s) => s.analysis?.nodes[node.id])
@@ -135,6 +225,7 @@ function NodeInspector({ node }: { node: BrickNode }) {
       </div>
       {report?.error && <div className="callout error">{report.error}</div>}
       {report?.warning && <div className="callout warn">{report.warning}</div>}
+      <FailsHere id={node.id} />
       {x && (
         <div className="explain">
           <p className="insp-text">{x.what}</p>
@@ -444,6 +535,7 @@ function Overview() {
           was sent.
         </div>
       )}
+      <FailsOverview />
       <div className="section-title">Try</div>
       <p className="insp-text small muted">
         Click a brick to read what it does and change its settings. Click a brick in the palette to add it, already wired. A brick turns red when

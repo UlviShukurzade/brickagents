@@ -45,7 +45,7 @@ def test_out_of_tries_the_run_ends_and_says_why():
     assert (end["stop_reason"], end["passed"], end["reasons"], end["turns"]) == (
         "check_failed", False, ["its answer never passed the Check"], 2)
     r = classify(events, {"contains_any": ["museum"]})
-    assert (r["group"], r["turn"]) == ("wrong_answer", 2)
+    assert (r["group"], r["turn"], r["brick"]) == ("wrong_answer", 2, "check")   # on the Check that never let it by
     assert r["why"] == "Its answer never passed the Check (twice): it doesn't contain “museum”."
 
 

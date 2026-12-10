@@ -59,10 +59,12 @@ type State = {
   raceA: Live | null // A's runs in a race (B's are `live`)
   suite: SuiteState | null // the tests running now (or just finished)
   testTry: { test: Test; result: TestResult } | null // a test's tries, opened on the Build tab (the one watched is the player's run)
+  focus: { id: string; n: number } | null // a brick to bring into view (n: each ask, even for the same brick)
 
   init: () => Promise<void>
   openProject: (id: string) => Promise<void>
   setTab: (t: Tab) => void
+  showBrick: (id: string) => void
   notify: (msg: string, kind?: 'info' | 'error' | 'success') => void
   onNodesChange: (c: NodeChangeset<BrickNode>) => void
   onEdgesChange: (c: EdgeChangeset<Edge>) => void
@@ -193,6 +195,7 @@ export const useStore = create<State>((set, get) => ({
   raceA: null,
   suite: null,
   testTry: null,
+  focus: null,
 
   init: async () => {
     const [system, catalog] = await Promise.all([api.system(), api.catalog()])
@@ -222,6 +225,20 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setTab: (tab) => set({ tab }),
+  // the Build tab, with this brick selected (its Inspector says what went wrong there)
+  // a test try that was open stays behind: its run and its note were about something else
+  showBrick: (id) => {
+    const live = get().live
+    const fromTest = !!live?.id.startsWith('test-')
+    set({
+      tab: 'build',
+      selTurn: null,
+      testTry: null,
+      ...(fromTest ? { live: null, player: { ...get().player, clock: 0, playing: false, run: 0 } } : {}),
+      focus: { id, n: (get().focus?.n ?? 0) + 1 },
+      nodes: get().nodes.map((n) => (n.selected !== (n.id === id) ? { ...n, selected: n.id === id } : n)),
+    })
+  },
 
   notify: (msg, kind = 'info') => {
     set({ toast: { msg, kind } })
@@ -646,6 +663,20 @@ export const useStore = create<State>((set, get) => ({
 }))
 
 // ---------------------------------------------------------------- the player's view of the store
+/** What people call a brick: a tool or specialist by its name, a Model by its model, anything else by its kind. */
+export function brickName(nodes: BrickNode[], kinds: Record<string, KindSpec>, id: string): string | null {
+  const n = nodes.find((x) => x.id === id)
+  if (!n) return null
+  const p = n.data.params
+  if ((n.data.kind === 'Tool' || n.data.kind === 'Specialist') && p.name) return String(p.name)
+  const label = `the ${kinds[n.data.kind]?.label ?? n.data.kind}`
+  if (nodes.filter((x) => x.data.kind === n.data.kind).length === 1) return label
+  // several of a kind: a Model by its model, anything else by where it sits from the left
+  if (n.data.kind === 'Model' && p.model && nodes.filter((x) => x.data.kind === 'Model' && x.data.params.model === p.model).length === 1) return `${label} (${String(p.model)})`
+  const order = nodes.filter((x) => x.data.kind === n.data.kind).sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
+  return `${label} (${['first', 'second', 'third', 'fourth', 'fifth'][order.indexOf(n)] ?? `#${order.indexOf(n) + 1}`})`
+}
+
 /** Which brick a step belongs to, for recordings made before steps said so. */
 export type Fallback = { model: string | null; tools: Record<string, string>; stop: string | null; start: string | null }
 

@@ -34,7 +34,6 @@ def model_loop(r: RunState, mid: str, message: str | None, *, thread: str | None
     memory = r.bricks[brick["memory"]]["params"] if brick.get("memory") else None
     docs = r.bricks[brick["knowledge"]]["params"] if brick.get("knowledge") else None
     pool = passages(docs.get("documents", "")) if docs else []
-    provider = r.provider(mid)
     where = {"brick": mid, "thread": thread, "parent": parent}
     first = True
     while True:
@@ -54,7 +53,7 @@ def model_loop(r: RunState, mid: str, message: str | None, *, thread: str | None
                est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}),
                **({"found": [i for i, _ in found]} if found is not None else {}))
         first = False
-        reply = provider.chat(messages, specs, temperature=p.get("temperature"), seed=r.draw,
+        reply = r.provider(mid).chat(messages, specs, temperature=p.get("temperature"), seed=r.draw,
                               context=int(p.get("context", 8192)))
         calls = [{"id": f"call_{turn}_{i}", "name": c["name"], "arguments": c["arguments"]}
                  for i, c in enumerate(reply.tool_calls)]
