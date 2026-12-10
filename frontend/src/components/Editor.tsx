@@ -5,7 +5,8 @@ import Inspector from './Inspector'
 import FirstMove from './FirstMove'
 import RunCard from './RunCard'
 import RunsPanel from './RunsPanel'
-import { ReturnEdge, WireEdge, type Wire } from './Wires'
+import { ReturnEdge, WireEdge, type Moving, type Wire } from './Wires'
+import { argsText, askerOf } from '../player'
 import { maxDur, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
 
 /** The dashed box around a specialist and its own tools: its own conversation, apart from the model that asks it. */
@@ -102,6 +103,105 @@ function usePlayback() {
       clearInterval(models)
     }
   }, [])
+}
+
+/**
+ * The text travelling along the wires right now: a tool request going out and its result coming back,
+ * the message a brick hands on, a specialist being asked, a Check sending an answer back.
+ * Keyed by wire id (a result goes back along `ret-<wire>`).
+ */
+function movingText(frame: Frame | null, edges: Edge[]): Record<string, Moving> {
+  const out: Record<string, Moving> = {}
+  if (!frame || frame.now.done) return out
+  const a = frame.now.active
+  if (!a || a.kind === 'done' || a.kind === 'queued') return out
+  const { run, clock } = frame
+  const b = segBrick(frame, a)
+  const f = Math.min(1, Math.max(0, (clock - a.start) / Math.max(0.01, a.end - a.start)))
+  const i = run.segs.indexOf(a)
+  // the agent's latest answer before now (recordings made before Routers and Checks noted their message)
+  const lastAnswer = () => {
+    for (let j = i - 1; j >= 0; j--) {
+      const s = run.segs[j]
+      if (s.kind === 'model' && !s.purpose && !s.parent) return s.fin.text
+    }
+    return run.task
+  }
+  const askedFrom = (callId: string | null | undefined) => {
+    const m = askerOf(run, callId, a)
+    return m ? segBrick(frame, m) : null
+  }
+  if (a.kind === 'tool' && b) {
+    // the wire from the model that made this very call (a tool or specialist can be wired to several)
+    const wire = edges.find((e) => e.source === askedFrom(a.call.id) && e.target === b && e.sourceHandle === 'tools')
+    if (!wire) return out
+    if (wire.targetHandle === 'asked') out[`ret-${wire.id}`] = { text: a.call.result, f, tone: 'result' } // a specialist's answer, going back
+    else if (f < 0.5) out[wire.id] = { text: `${a.call.name}(${argsText(a.call.arguments)})`, f: f * 2, tone: 'call' }
+    else out[`ret-${wire.id}`] = { text: a.call.result, f: (f - 0.5) * 2, tone: 'result' }
+    return out
+  }
+  if (a.kind === 'model' && b) {
+    // the message arriving, over the first part of the turn (a live turn grows as it goes: use the time itself)
+    const g = a.pending ? (clock - a.start) / 0.8 : f / 0.4
+    if (g >= 1) return out
+    if (a.sent.asked != null) {
+      // a specialist's first turn: the request, from the model that asked it
+      const wire = edges.find((e) => e.source === askedFrom(a.parent) && e.target === b && e.targetHandle === 'asked')
+      if (wire) out[wire.id] = { text: a.sent.asked, f: g, tone: 'message' }
+      return out
+    }
+    const prev = run.segs[i - 1]
+    // a Router, a Check, a person's message or a tool result already carried it along its wire
+    if (prev && ['tool', 'said', 'route', 'check'].includes(prev.kind)) return out
+    if (prev && segBrick(frame, prev) === b) return out
+    const said = [...a.sent.parts].reverse().find((p) => p.kind === 'task' || p.kind === 'user')
+    if (!said) return out
+    if (prev && prev.kind === 'human') {
+      const wire = edges.find((e) => e.source === segBrick(frame, prev) && e.target === b && e.sourceHandle === (prev.approved ? 'approve' : 'reject'))
+      if (wire) out[wire.id] = { text: said.text, f: g, tone: 'message' }
+      return out
+    }
+    const from = prev ? segBrick(frame, prev) : frame.fallback.start
+    const wire = edges.find((e) => e.source === from && e.target === b && e.targetHandle === 'in')
+    if (wire) out[wire.id] = { text: said.text, f: g, tone: 'message' }
+    return out
+  }
+  if (a.kind === 'said') {
+    const wire = edges.find((e) => e.source === frame.fallback.start && e.sourceHandle === 'next')
+    if (wire) out[wire.id] = { text: a.message, f, tone: 'message' }
+  } else if (a.kind === 'route' && b) {
+    // the message the Router got, going the way it picked
+    const wire = edges.find((e) => e.source === b && e.sourceHandle === (a.route === 'otherwise' ? 'otherwise' : `route:${a.route}`))
+    if (wire) out[wire.id] = { text: a.message ?? lastAnswer(), f, tone: 'message' }
+  } else if (a.kind === 'check' && b) {
+    const wire = edges.find((e) => e.source === b && e.sourceHandle === (a.check.passed ? 'pass' : 'retry'))
+    if (wire && a.check.passed) out[wire.id] = { text: a.check.message ?? lastAnswer(), f, tone: 'message' }
+    else if (wire && a.check.feedback) out[wire.id] = { text: a.check.feedback, f, tone: 'feedback' }
+  }
+  return out
+}
+
+/** Across ten runs: how many runs went along each wire that's a choice (a tool, a way out, pass or try again). */
+function choiceCounts(frame: Frame | null, edges: Edge[]): Record<string, number> {
+  const took: Record<string, number> = {}
+  if (!frame?.ten) return took
+  frame.runs.forEach((run, i) => {
+    const used = new Set<string>()
+    for (const s of frame.ten!.states[i].past) {
+      const b = segBrick(frame, s)
+      if (!b) continue
+      if (s.kind === 'tool') {
+        // only the wire from the model that made the call
+        const m = askerOf(run, s.call.id, s)
+        const from = m ? segBrick(frame, m) : null
+        edges.filter((e) => e.source === from && e.target === b && e.sourceHandle === 'tools').forEach((e) => used.add(e.id))
+      }
+      if (s.kind === 'route') edges.filter((e) => e.source === b && e.sourceHandle === (s.route === 'otherwise' ? 'otherwise' : `route:${s.route}`)).forEach((e) => used.add(e.id))
+      if (s.kind === 'check') edges.filter((e) => e.source === b && e.sourceHandle === (s.check.passed ? 'pass' : s.check.feedback ? 'retry' : '-')).forEach((e) => used.add(e.id))
+    }
+    used.forEach((id) => (took[id] = (took[id] ?? 0) + 1))
+  })
+  return took
 }
 
 /** The wires the run is moving along right now. */
@@ -269,11 +369,9 @@ function Canvas() {
   const wires = useMemo(() => {
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]))
     const flows = flowingWires(frame, edges)
-    const thick: Record<string, number> = {}
-    if (frame?.ten)
-      frame.runs.forEach((_, i) =>
-        new Set(frame.ten!.states[i].past.filter((s) => s.kind === 'tool').map((s) => segBrick(frame, s))).forEach((t) => t && (thick[t] = (thick[t] ?? 0) + 1)),
-      )
+    const moving = movingText(frame, edges)
+    const took = choiceCounts(frame, edges)
+    const choice = (e: Edge) => e.sourceHandle === 'tools' || e.sourceHandle === 'otherwise' || e.sourceHandle?.startsWith('route:') || e.sourceHandle === 'pass' || e.sourceHandle === 'retry'
     const out: Wire[] = []
     let labelledCall = false
     for (const e of edges) {
@@ -292,8 +390,11 @@ function Canvas() {
       else if (e.sourceHandle === 'approve' || e.sourceHandle === 'reject') label = e.sourceHandle
       if (analysis?.edges_bad.includes(e.id)) cls.push('edge-bad')
       if (flows.has(e.id)) cls.push('flow')
-      const style = e.sourceHandle === 'tools' && frame?.ten ? { strokeWidth: 2 + (thick[e.target] ?? 0) * 0.9 } : undefined
-      out.push({ ...e, type: 'wire', className: cls.join(' '), data: { label }, style })
+      const counted = frame?.ten && choice(e)
+      // how many of the runs went this way (a way out keeps its name: "billing · 6 of 10")
+      if (counted) label = `${label && e.sourceHandle !== 'tools' ? `${label} · ` : ''}${took[e.id] ?? 0} of ${frame!.runs.length}`
+      const style = counted ? { strokeWidth: 1.5 + (took[e.id] ?? 0) * 0.9 } : undefined
+      out.push({ ...e, type: 'wire', className: cls.join(' '), data: { label, moving: moving[e.id] }, style })
       if (e.sourceHandle === 'tools' && (t?.data.kind === 'Tool' || t?.data.kind === 'Specialist')) {
         out.push({
           id: `ret-${e.id}`,
@@ -306,7 +407,7 @@ function Canvas() {
           selectable: false,
           deletable: false,
           focusable: false,
-          data: { label: t.data.kind === 'Specialist' ? 'its answer goes back' : labelledCall ? undefined : 'result goes back' },
+          data: { label: t.data.kind === 'Specialist' ? 'its answer goes back' : labelledCall ? undefined : 'result goes back', moving: moving[`ret-${e.id}`] },
         })
         labelledCall = true
       }

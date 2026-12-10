@@ -1,7 +1,7 @@
 import { memo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { dotClass, fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
-import { argsText, historyParts, partBg, partsScaled, stopWords, turnsBefore, type ModelSeg, type ScaledPart, type Seg } from '../player'
+import { argsText, historyParts, moveLabel, partBg, partsScaled, stopWords, turnsBefore, type ModelSeg, type ScaledPart, type Seg } from '../player'
 import type { PortSpec } from '../api'
 
 const SIDE = { top: Position.Top, bottom: Position.Bottom, left: Position.Left, right: Position.Right }
@@ -23,6 +23,68 @@ export function Bar({ parts, total }: { parts: ScaledPart[]; total: number }) {
       ))}
     </div>
   )
+}
+
+/**
+ * The pile: everything the model was sent on this turn, one block per piece, sized by its tokens.
+ * What's new since its previous turn is marked; what Memory cut sits above, faded and crossed out.
+ * It is sent again, whole, every turn: that's all the model knows.
+ */
+function Pile({ parts, total, fresh, cut }: { parts: ScaledPart[]; total: number; fresh: number; cut: { label: string; text: string }[] }) {
+  // the pile grows with what it was sent: ~30 px for a first turn, up to 80 px for a long run
+  const MAX = Math.round(Math.min(80, Math.max(28, 28 + 18 * Math.log2(Math.max(1, total) / 300))))
+  // more than 9 pieces: the oldest of the conversation fold into one block, so the pile stays readable
+  const head = parts.filter((p) => ['instructions', 'documents', 'tools'].includes(p.kind))
+  const talk = parts.slice(head.length)
+  const shown: (ScaledPart & { k: number; n0?: number })[] = head.map((p, k) => ({ ...p, k }))
+  const keep = 9 - head.length
+  if (talk.length > keep) {
+    const old = talk.slice(0, talk.length - keep + 1)
+    shown.push({ kind: 'history', label: `${old.length} earlier messages`, text: old.map((p) => p.text).join('\n'), n: old.reduce((a, p) => a + p.n, 0), k: head.length })
+    talk.slice(talk.length - keep + 1).forEach((p, j) => shown.push({ ...p, k: parts.length - (keep - 1) + j }))
+  } else talk.forEach((p, j) => shown.push({ ...p, k: head.length + j }))
+  return (
+    <div className="pile" title="Everything the model was sent on this turn. It is sent again, whole, every turn.">
+      {cut.length > 0 && (
+        <div className="pile-cut" title={cut.map((c) => c.text).join('\n')}>
+          {cut.length} cut by Memory: the model can't see {cut.length === 1 ? 'it' : 'them'}
+        </div>
+      )}
+      {shown.map((p) => {
+        const h = Math.max(4, Math.round((p.n / total) * MAX))
+        const isNew = p.k >= parts.length - fresh
+        return (
+          <div key={p.k} className={`pile-part ${isNew ? 'new' : ''}`} style={{ height: h, background: partBg(p.kind) }} title={`${p.label} (≈${fmtTok(p.n)} tokens)\n${p.text.slice(0, 300)}`}>
+            {h >= 13 && (
+              <span className="pile-label">
+                {p.label}
+                {isNew ? ' · new' : ''}
+              </span>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/** Across ten runs: what this model did on its first turn, and how often ("7 ask search_shelf · 3 answer"). */
+function firstMoves(f: Frame, id: string): string {
+  const counts: Record<string, number> = {}
+  let seen = 0
+  f.runs.forEach((_, i) => {
+    const s = f.ten!.states[i].past.find((x): x is ModelSeg => x.kind === 'model' && !x.purpose && segBrick(f, x) === id)
+    if (!s || s.pending) return
+    seen++
+    const m = moveLabel(s)
+    counts[m] = (counts[m] ?? 0) + 1
+  })
+  if (!seen) return ''
+  const words = (m: string, n: number) => (m === 'answer' ? `answer${n === 1 ? 's' : ''}` : m === 'wrote the call as text' ? 'wrote it as text' : `ask${n === 1 ? 's' : ''} ${m}`)
+  return Object.entries(counts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([m, n]) => `${n} ${words(m, n)}`)
+    .join(' · ')
 }
 
 /** The steps of the run so far that belong to this brick. */
@@ -62,6 +124,10 @@ function ModelLive({ f, id }: { f: Frame; id: string }) {
         : ['', fin.text ? 'Answered' : '']
   }
   const { total, parts } = partsScaled(ms)
+  // what's new since this model's previous turn in the same conversation
+  const prev = [...f.run.segs].reverse().find((s): s is ModelSeg => s.kind === 'model' && s.start < ms.start && s.brick === ms.brick && (s.sent.thread ?? null) === (ms.sent.thread ?? null))
+  const all = (s: ModelSeg) => s.sent.parts.length + (s.sent.cut ?? []).length
+  const fresh = prev ? Math.min(parts.length, Math.max(0, all(ms) - all(prev))) : parts.length
   return (
     <>
       <div className="b-live">
@@ -79,7 +145,7 @@ function ModelLive({ f, id }: { f: Frame; id: string }) {
             ))
           : say && <div className="say">{say.length > 260 ? '…' + say.slice(-260) : say}</div>}
       </div>
-      <Bar parts={parts} total={total} />
+      <Pile parts={parts} total={total} fresh={fresh} cut={ms.sent.cut ?? []} />
       <div className="b-sub">
         Read {ms.fin.prompt_tokens ? '' : '≈'}
         {fmtTok(total)} of the {fmtTok(ms.sent.limit)} tokens it can take
@@ -259,6 +325,7 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
   ports.forEach((x) => (sides[x.side] ||= []).push(x))
   const routeSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'route') : undefined
   const checkSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'check') : undefined
+  const odds = f?.ten && data.kind === 'Model' ? firstMoves(f, id) : '' // worked out once per frame
   const humanSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'waiting' || s.kind === 'human') : undefined
 
   return (
@@ -345,6 +412,7 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
         {data.kind === 'Model' && (
           <>
             <div className="b-title">{String(p.model || 'Choose a model')}</div>
+            {odds && <div className="b-odds">First move, {f!.runs.length} runs: {odds}</div>}
             {f && lastModelOf(f, id) ? <ModelLive f={f} id={id} /> : <div className="b-sub clamp2">{String(p.instructions || summary('Model', p))}</div>}
           </>
         )}

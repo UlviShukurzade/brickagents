@@ -91,11 +91,11 @@ def _flow_lines(plan: dict) -> list[str]:
             lines += [f"                reply = ask_model(r, {nid!r}, message, \"route\")      # a model reads it and picks",
                       f"                route = route_from_reply(BRICKS[{nid!r}][\"params\"], reply)",
                       f"                step = {n['routes']!r}[route]",
-                      f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step, by=\"model\", reply=reply)"]
+                      f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step, message=message, by=\"model\", reply=reply)"]
         elif n["type"] == "Router":
             lines += [f"                route = route_for(BRICKS[{nid!r}][\"params\"], message)     # a rule: words to look for",
                       f"                step = {n['routes']!r}[route]",
-                      f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step)"]
+                      f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step, message=message)"]
         elif n["type"] == "Check":
             by_model = n["params"].get("checks") == "a model"
             tries = int(n["params"].get("tries", 2))
@@ -103,7 +103,7 @@ def _flow_lines(plan: dict) -> list[str]:
                        if by_model else f"                ok, reason = check_rule(BRICKS[{nid!r}][\"params\"], message)     # a rule: look at the words"),
                       f"                fails = r.fails[{nid!r}] = r.fails.get({nid!r}, 0) + (not ok)",
                       f"                seen = {{\"brick\": {nid!r}, \"passed\": ok, \"reason\": reason, \"by\": {'model' if by_model else 'rule'!r}, "
-                      f"\"fails\": fails, \"tries\": {tries}}}",
+                      f"\"fails\": fails, \"tries\": {tries}, \"message\": message}}",
                       "                if ok:",
                       "                    r.emit(\"checked\", **seen)",
                       f"                    step = {n['pass']!r}"]

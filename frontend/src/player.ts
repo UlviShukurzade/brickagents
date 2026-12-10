@@ -23,7 +23,7 @@ type SegBase = { turn: number; start: number; end: number; brick: string | null;
 export type Seg =
   | (SegBase & { kind: 'model'; sent: Sent; fin: ModelCallFinished; purpose?: 'route' | 'check' | null })
   | (SegBase & { kind: 'tool'; call: ToolCalled })
-  | (SegBase & { kind: 'route'; route: string; target: string; by?: 'model'; reply?: string })
+  | (SegBase & { kind: 'route'; route: string; target: string; by?: 'model'; reply?: string; message?: string })
   | (SegBase & { kind: 'said'; message: string; index: number; of: number })
   | (SegBase & { kind: 'check'; check: Checked })
   | (SegBase & { kind: 'waiting'; show: string })
@@ -85,7 +85,7 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
       segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + hold, brick, call: e, replayed: e.replayed, parent: e.parent ?? null })
       t += hold
     } else if (e.type === 'routed') {
-      segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target, by: e.by, reply: e.reply })
+      segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target, by: e.by, reply: e.reply, message: e.message })
       t += STEP_HOLD
     } else if (e.type === 'user_said') {
       // the person's next message arrives (a Conversation): it goes to the first model, from the start
@@ -170,6 +170,20 @@ export function turnsBefore(run: Run, c: number): number {
   const said = [...run.segs].reverse().find((s) => s.kind === 'said' && s.start <= c)
   if (!said) return 0
   return Math.max(0, ...run.segs.filter((s): s is ModelSeg => s.kind === 'model' && s.start < said.start).map((s) => s.turn))
+}
+
+/**
+ * The model turn that made a tool call (by the call's id), so the right wire carries it.
+ * The latest such turn before `seg`: some models number their calls afresh every turn.
+ */
+export function askerOf(run: Run, callId: string | null | undefined, seg: Seg): ModelSeg | null {
+  if (!callId) return null
+  const i = run.segs.indexOf(seg)
+  for (let j = (i < 0 ? run.segs.length : i) - 1; j >= 0; j--) {
+    const s = run.segs[j]
+    if (s.kind === 'model' && (s.fin.tool_calls ?? []).some((c) => c.id === callId)) return s
+  }
+  return null
 }
 
 /** Where a run stands at time c. */

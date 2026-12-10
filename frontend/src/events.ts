@@ -52,9 +52,9 @@ export type ToolCalled = Base & {
   valid: boolean
   dry: boolean
 }
-export type Routed = Base & { type: 'routed'; route: string; target: string; by?: 'model'; reply?: string }
+export type Routed = Base & { type: 'routed'; route: string; target: string; by?: 'model'; reply?: string; message?: string }
 export type UserSaid = Base & { type: 'user_said'; message: string; index: number; of: number }
-export type Checked = Base & { type: 'checked'; passed: boolean; reason: string; by: 'rule' | 'model'; fails: number; tries: number; feedback?: string }
+export type Checked = Base & { type: 'checked'; passed: boolean; reason: string; by: 'rule' | 'model'; fails: number; tries: number; feedback?: string; message?: string }
 export type Waiting = Base & { type: 'waiting'; show: string }
 export type Human = Base & { type: 'human'; approved: boolean }
 export type ErrorEvent = Base & { type: 'error'; message: string; turn: number | null }

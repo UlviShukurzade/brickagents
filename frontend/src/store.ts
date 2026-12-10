@@ -298,7 +298,7 @@ export const useStore = create<State>((set, get) => ({
         pos = { x: m.x - 300, y: m.y + 140 }
         if (free(model.id, 'memory', 'target')) wire(id, 'out', model.id, 'memory')
       } else if (kind === 'Stop') {
-        pos = { x: m.x + 20, y: m.y + 300 }
+        pos = { x: m.x + 20, y: m.y + 360 }
         if (free(model.id, 'answer', 'source')) wire(model.id, 'answer', id, 'in')
       } else if (kind === 'Task' || kind === 'Conversation') {
         pos = { x: m.x + 20, y: m.y - 190 }
@@ -362,7 +362,7 @@ export const useStore = create<State>((set, get) => ({
       pos[id] ??= { x, y: y + top }
       let h = 0
       for (const k of out(id, 'tools')) if (!placed.has(k)) h += lay(k, x + 400, y + top + h)
-      return top + Math.max(240, h) + 22 + (d - 1) * 22 + 20
+      return top + Math.max(300, h) + 22 + (d - 1) * 22 + 20
     }
     let column = 280
     models.forEach((m) => {
@@ -376,7 +376,7 @@ export const useStore = create<State>((set, get) => ({
       into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 }))
       into(m.id, 'knowledge').forEach((d) => (pos[d] ??= { x: mx - 300, y: 140 }))
       into(m.id, 'in').forEach((t) => ['Task', 'Conversation'].includes(kindOf(t) ?? '') && (pos[t] ??= { x: mx + 20, y: 0 }))
-      let y = 490
+      let y = 550 // below the Model, with room for the pile it grows during a run
       const below = [...out(m.id, 'answer')]
       while (below.length) {
         const next = below.shift()!

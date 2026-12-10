@@ -141,7 +141,7 @@ class Runner:
                         reply = self.ask_model(current, message, "route") if by_model else None
                         route = route_from_reply(node["params"], reply) if by_model else route_for(node["params"], message)
                         target = node["routes"][route]
-                        self.emit("routed", brick=current, route=route, target=target,
+                        self.emit("routed", brick=current, route=route, target=target, message=message,
                                   **({"by": "model", "reply": reply} if by_model else {}))
                         current = target
                     elif kind == "Check":
@@ -151,7 +151,7 @@ class Runner:
                         fails = self.fails[current] = self.fails.get(current, 0) + (not ok)
                         tries = int(node["params"].get("tries", 2))
                         seen = {"brick": current, "passed": ok, "reason": reason, "by": "model" if by_model else "rule",
-                                "fails": fails, "tries": tries}
+                                "fails": fails, "tries": tries, "message": message}
                         if ok:
                             self.emit("checked", **seen)
                             current = node["pass"]

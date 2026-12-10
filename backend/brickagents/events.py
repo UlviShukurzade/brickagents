@@ -103,6 +103,7 @@ class Routed(_Event):
     target: str
     by: str | None = None           # "model": a model picked the way out
     reply: str | None = None        # what that model said
+    message: str | None = None      # the message it routed
 
 
 class UserSaid(_Event):
@@ -120,6 +121,7 @@ class Checked(_Event):
     fails: int = 0
     tries: int = 1
     feedback: str | None = None     # what was sent back to the model, when it failed and may try again
+    message: str | None = None      # the answer it looked at
 
 
 class Waiting(_Event):

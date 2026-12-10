@@ -101,7 +101,7 @@ def graph_for(t: dict) -> dict:
         node("task", "Task", X_MODEL + 20, 0, task=t["task"]),
         node("model", "Model", X_MODEL, Y_MODEL, instructions=t["instructions"]),
         node("memory", "Memory", X_MODEL - 300, Y_MODEL + 140),
-        node("stop", "Stop", X_MODEL + 20, Y_MODEL + 300),
+        node("stop", "Stop", X_MODEL + 20, Y_MODEL + 360),
     ]
     edges = [edge("task", "next", "model", "in"), edge("memory", "out", "model", "memory"),
              edge("model", "answer", "stop", "in")]
