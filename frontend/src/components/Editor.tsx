@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, type DragEvent } from 'react'
 import { Background, BackgroundVariant, Controls, MiniMap, Panel, ReactFlow, useReactFlow, type Edge, type IsValidConnection, type Node, type NodeProps } from '@xyflow/react'
 import BrickNode from './BrickNode'
 import Inspector from './Inspector'
+import FirstMove from './FirstMove'
 import RunCard from './RunCard'
 import RunsPanel from './RunsPanel'
 import { ReturnEdge, WireEdge, type Wire } from './Wires'
@@ -338,6 +339,9 @@ function Canvas() {
         <Background variant={BackgroundVariant.Dots} gap={24} size={1.2} />
         <Panel position="top-left">
           <RunCard />
+        </Panel>
+        <Panel position="top-right">
+          <FirstMove />
         </Panel>
         <Controls showInteractive={false} position="bottom-left" />
         <MiniMap

@@ -1,5 +1,5 @@
 // Typed client for the Brick Agents backend.
-import type { RunEvent } from './events'
+import type { Part, RunEvent } from './events'
 
 export type ParamSpec = {
   name: string
@@ -109,7 +109,10 @@ export type Verdict = { p: number; words: string; level: 'clear' | 'maybe' | 'no
 export type WhyResult = { turn: number; choice: string; change: Change; change_words: string; n: number; control: Move[]; changed: Move[]; verdict: Verdict | null; reason: string | null }
 export type SweepRow = { index: number; sentence: string; changed: number; control: number; moves: string[]; p: number; words: string; level: string }
 export type SweepResult = { turn: number; choice: string; n: number; control: number | null; rows: SweepRow[] }
-export type ExperimentState = { id: string; kind: 'why' | 'sweep'; status: 'running' | 'done' | 'error'; done: number; total: number; error: string | null; result: WhyResult & SweepResult }
+/** Before any run: what the first model is sent on its first turn (every_turn: the part it's sent again every turn). */
+export type Preview = { brick: string; parts: Part[]; est_tokens: number; limit: number; every_turn: number; tools: string[]; provider?: string }
+export type FirstResult = { preview: Preview; n: number; counts: Record<string, number>; moves: { draw: number; move: string; text: string }[] }
+export type ExperimentState = { id: string; kind: 'why' | 'sweep' | 'first'; status: 'running' | 'done' | 'error'; done: number; total: number; error: string | null; result: WhyResult & SweepResult }
 export type BatchState = { id: string; status: 'running' | 'waiting' | 'done'; offset: number; runs: RunState[] }
 
 async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
@@ -163,6 +166,8 @@ export const api = {
   why: (body: { graph: Graph; source: ForkSource; turn: number; change: Change; n: number; ask: boolean }) => req<{ id: string }>('POST', '/api/why', body),
   sweep: (body: { graph: Graph; source: ForkSource; turn: number; n: number }) => req<{ id: string }>('POST', '/api/why/sweep', body),
   experiment: (id: string) => req<ExperimentState>('GET', `/api/experiments/${id}`),
+  preview: (graph: Graph) => req<Preview>('POST', '/api/preview', graph),
+  firstMove: (graph: Graph, n: number) => req<{ id: string; preview: Preview }>('POST', '/api/firstmove', { graph, n }),
   stopExperiment: (id: string) => req<{ ok: boolean }>('POST', `/api/experiments/${id}/stop`),
   fork: (body: { graph: Graph; project_id?: string; source: ForkSource; turn: number; edits: { index: number; text: string }[]; n: number; dry_run: boolean; checks?: Checks | null }) =>
     req<{ id: string; offset: number; runs: { id: string; draw: number }[] }>('POST', '/api/fork', body),

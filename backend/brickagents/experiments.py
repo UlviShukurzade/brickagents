@@ -23,7 +23,10 @@ from . import providers
 from .jobs import slots_for
 from .recorder import Cached
 from .runtime.fork import ForkError, state_before
-from .runtime.runner import ask_why, move_of, next_move
+from .graph import compile_plan
+from .runtime import context
+from .runtime.rules import spec_of
+from .runtime.runner import ask_why, found_for, move_of, next_move
 from .stats import verdict
 
 _SPLIT = re.compile(r"(?<=[.!?])\s+")
@@ -31,6 +34,33 @@ _SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 def sentences(text: str) -> list[str]:
     return [s.strip() for s in _SPLIT.split(text or "") if s.strip()]
+
+
+def first_turn(graph: dict) -> tuple[dict, dict]:
+    """Before any run: the state just before the first model's first turn, and what it will be sent then.
+
+    Returns (state, preview). preview: {brick, parts, est_tokens, limit, every_turn, tools}. every_turn is what
+    the model is sent again on every turn whatever happens (its instructions, documents and tool descriptions)."""
+    plan = compile_plan(graph)
+    nodes, mid = plan["nodes"], plan["start"]
+    if nodes[mid]["type"] != "Model":
+        raise ForkError("The run doesn't start with a Model, so there's no first move to try.")
+    start = next(n for n in nodes.values() if n["type"] in ("Task", "Conversation"))
+    if start["type"] == "Conversation":
+        first = next((m.strip() for m in str(start["params"].get("messages", "")).splitlines() if m.strip()), "")
+    else:
+        first = str(start["params"].get("task", ""))
+    hist = [{"role": "user", "content": first}]
+    p = nodes[mid]["params"]
+    specs = [spec_of(nodes[t]) for t in nodes[mid]["tools"]]
+    memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
+    limit = int(p.get("context", 8192))
+    _, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory, limit=limit,
+                                  found=found_for(nodes, mid, hist))
+    every = sum(x["tokens"] for x in parts if x["kind"] in ("instructions", "documents", "tools"))
+    preview = {"brick": mid, "parts": parts, "est_tokens": sum(x["tokens"] for x in parts), "limit": limit,
+               "every_turn": every, "tools": [s["name"] for s in specs], "provider": p.get("provider")}
+    return {"brick": mid, "histories": {mid: hist}, "called": [], "asked": {}, "prefix": []}, preview
 
 
 def choice_at(events: list[dict], turn: int) -> str:
@@ -154,6 +184,27 @@ class Experiments:
             exp.result["verdict"] = {**verdict(c, n, d, n), "control": c, "changed": d}
 
         self.items[exp.id] = exp
+        threading.Thread(target=self._run, args=(exp, work), daemon=True).start()
+        return exp
+
+    def start_first(self, graph: dict, *, n: int = 5) -> Experiment:
+        """Before any run: ask the first model's first turn n times (the same draws as a run's first n tries,
+        so an unchanged design comes back from the recording), and count what it does first."""
+        state, preview = first_turn(graph)
+        exp = Experiment("first", n)
+        exp.result = {"preview": preview, "n": n, "moves": [], "counts": {}}
+        draws = list(range(1, n + 1))
+
+        def work():
+            def seen(m):
+                exp.result["moves"].append(_slim(m))
+                exp.result["counts"][m["move"]] = exp.result["counts"].get(m["move"], 0) + 1
+            self._ask(exp, graph, state, draws, seen)
+            exp.result["moves"].sort(key=lambda m: m["draw"])
+
+        self.items[exp.id] = exp
+        while len(self.items) > 50:                    # keep the most recent; older ones were for older edits
+            self.items.pop(next(iter(self.items)))
         threading.Thread(target=self._run, args=(exp, work), daemon=True).start()
         return exp
 

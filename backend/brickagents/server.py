@@ -13,7 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__, db, store, testing
 from .bricks import catalog
 from .graph import CompileError, analyze, conversation_messages
-from .experiments import experiments, sentences
+from .experiments import experiments, first_turn, sentences
 from .jobs import design_hash, manager
 from .runtime.fork import ForkError, apply_edits, label, state_before
 from .providers import available
@@ -201,6 +201,26 @@ def why_sweep(body: dict = Body(...)) -> dict:
     except (ForkError, CompileError) as e:
         bad(str(e))
     return {"id": exp.id}
+
+
+@app.post("/api/preview")
+def preview(graph: dict = Body(...)) -> dict:
+    """What the first model will be sent on its first turn, before any run: no model is called."""
+    try:
+        return first_turn(graph)[1]
+    except (ForkError, CompileError) as e:
+        bad(str(e))
+
+
+@app.post("/api/firstmove")
+def first_move(body: dict = Body(...)) -> dict:
+    """Ask the first model's first turn n times (5 by default), to see what it does first: {graph, n?}."""
+    graph = body.get("graph") or bad("Send the design.")
+    try:
+        exp = experiments.start_first(graph, n=max(1, min(10, int(body.get("n", 5)))))
+    except (ForkError, CompileError) as e:
+        bad(str(e))
+    return {"id": exp.id, "preview": exp.result["preview"]}
 
 
 @app.get("/api/experiments/{eid}")
