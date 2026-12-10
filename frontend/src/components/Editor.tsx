@@ -117,6 +117,7 @@ function flowingWires(frame: Frame | null, edges: Edge[]): Set<string> {
   if (!now.done && a) {
     if (a.kind === 'model' && b) {
       into(b, 'memory')
+      into(b, 'knowledge')
       if (clock - a.start < 1) {
         const prev = run.segs[i - 1]
         if (!prev) into(b, 'in')
@@ -284,6 +285,7 @@ function Canvas() {
         if (t?.data.kind === 'Specialist') label = 'asks it'
         else if (!labelledCall) label = 'asks for a tool'
       } else if (e.targetHandle === 'memory') cls.push('mem')
+      else if (e.targetHandle === 'knowledge') cls.push('know')
       else if (s?.data.kind === 'Model' && e.sourceHandle === 'answer') label = 'answer'
       else if (e.sourceHandle?.startsWith('route:') || e.sourceHandle === 'otherwise') label = e.sourceHandle.replace('route:', '')
       else if (e.sourceHandle === 'approve' || e.sourceHandle === 'reject') label = e.sourceHandle

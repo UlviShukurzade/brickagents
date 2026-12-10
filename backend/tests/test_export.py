@@ -51,7 +51,20 @@ def test_thirty_random_designs_are_valid_and_varied():
     assert kinds >= {"Router", "HumanCheck", "Specialist", "Memory", "memory:last messages", "memory:what fits"}
 
 
-@pytest.mark.parametrize("seed", range(30))
+@pytest.mark.parametrize("which", range(3))
+def test_designs_combining_the_newer_bricks_export_to_the_same_run(which, tmp_path):
+    from exporthelp import combo_designs
+
+    from brickagents.graph import analyze
+    g = combo_designs()[which]
+    assert analyze(g).ok, analyze(g).issues
+    for draw in range(1, 9):
+        app, exported, app_keys, export_keys = both(g, tmp_path / str(draw), draw)
+        assert export_keys == app_keys
+        assert steps(exported) == steps(app), (which, draw)
+
+
+@pytest.mark.parametrize("seed", range(60))
 def test_random_designs_export_to_the_same_run(seed, tmp_path):
     from exporthelp import random_design
     g = random_design(seed)

@@ -33,7 +33,7 @@ def test_templates_are_clean():
 def test_empty_design_says_what_to_add():
     a = analyze({"nodes": [], "edges": []})
     assert not a.ok
-    assert a.issues == ["Add a Task: it's where every run starts.", "Add a Model: it's the part that reads and decides.",
+    assert a.issues == ["Add a Task or a Conversation: it's where every run starts.", "Add a Model: it's the part that reads and decides.",
                         "Add a Stop so the agent can finish."]
 
 
@@ -47,7 +47,7 @@ def test_answer_that_goes_nowhere():
 def test_task_not_connected():
     a = analyze(without_edge(loop(), "task", "next"))
     assert a.nodes["task"].error.startswith("Connect the Task to a Model")
-    assert a.nodes["model"].warning == "Nothing leads here from the Task, so it never runs."
+    assert a.nodes["model"].warning == "Nothing leads here from the start, so it never runs."
 
 
 def test_tool_nobody_can_call_and_bad_names():
@@ -114,6 +114,6 @@ def test_compile_plan():
 
 def test_catalog_has_every_kind_with_ports():
     kinds = {k["type"]: k for k in catalog()["kinds"]}
-    assert list(kinds) == ["Task", "Model", "Tool", "Specialist", "Memory", "Router", "HumanCheck", "Stop"]
-    assert {p["id"] for p in kinds["Model"]["ports"]} == {"in", "memory", "tools", "answer"}
-    assert {p["id"] for p in kinds["Specialist"]["ports"]} == {"asked", "tools"}
+    assert list(kinds) == ["Task", "Conversation", "Model", "Tool", "Specialist", "Documents", "Memory", "Router", "Check", "HumanCheck", "Stop"]
+    assert {p["id"] for p in kinds["Model"]["ports"]} == {"in", "memory", "knowledge", "tools", "answer"}
+    assert {p["id"] for p in kinds["Specialist"]["ports"]} == {"asked", "knowledge", "tools"}

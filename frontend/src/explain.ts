@@ -7,6 +7,11 @@ export const EXPLAIN: Record<string, Explainer> = {
     what: 'The job you give the agent. It goes to the model as the first message, right after the instructions.',
     look: 'Every run starts from exactly these words. Ten runs of the same words can still go different ways.',
   },
+  Conversation: {
+    what: 'A person talking to the agent: several messages, one after another. Each message runs the agent from the start, and its models keep the conversation so far.',
+    why: '“It remembers what I said” is Memory at work: every turn, the whole conversation so far is sent again. Keep only the last few messages and something said early is gone.',
+    look: 'Watch each message arrive on the brick, and the pile the model is sent grow with every message.',
+  },
   Model: {
     what: 'The language model. Each turn it reads everything it is sent (the instructions, the tool descriptions, the task and everything that has happened so far) and decides one thing: ask for a tool, or answer.',
     why: 'It remembers nothing between turns. The program sends it the whole story again, every turn. That is all it knows.',
@@ -22,6 +27,11 @@ export const EXPLAIN: Record<string, Explainer> = {
     why: "It starts fresh every time it's asked. It never sees your Model's task, instructions or history: only the request. Whatever the request leaves out, it doesn't know.",
     look: 'The dashed frame is its own conversation. Click one of its turns under the canvas to see exactly what it was sent: usually much less than your Model.',
   },
+  Documents: {
+    what: 'Text the agent can draw on. Each turn, the program searches it for the latest message and pastes the best few passages into what the model is sent.',
+    why: 'The model never reads your documents. It sees only the passages the search picked. A wrong passage, or none, and it answers without the facts.',
+    look: 'Click a turn: “From the documents” shows exactly which passages were pasted in.',
+  },
   Memory: {
     what: "The list of messages that grows each turn: the task, the model's own earlier replies and every tool result. It doesn't think; it decides what the model is sent.",
     why: "All of it is sent to the model again on every turn. Keep only the last few messages and anything older is gone: the model can't know it any more.",
@@ -31,6 +41,11 @@ export const EXPLAIN: Record<string, Explainer> = {
     what: 'Sends the run one way or another. Each way out has words to look for in the last message; anything else goes to “otherwise”.',
     why: 'A fixed rule is predictable. A model deciding is flexible but varies. Seeing which one you have helps you trust the run.',
     look: 'Each line in its settings becomes a way out at the bottom of the brick.',
+  },
+  Check: {
+    what: 'Looks at an answer before it goes on: by a rule (words it must or mustn’t have, valid JSON, its length) or by a model answering your yes/no question.',
+    why: 'Reliable agents mostly come from the program around the model, not a better model. Told what was wrong, a model can often fix its own answer.',
+    look: 'A failed check sends the reason back. Watch the model read it and try again.',
   },
   HumanCheck: {
     what: 'Pauses the run and asks a person to approve before it goes on.',

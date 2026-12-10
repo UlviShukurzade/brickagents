@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { RunEvent } from '../events'
-import { argsText, stopWords } from '../player'
-import { anyPaid, designDiff, fromFlow, maxDur, modelProblem, modelsKey, selectFrame, useStore } from '../store'
+import { argsText, stopWords, turnsBefore } from '../player'
+import { anyPaid, designDiff, fromFlow, maxDur, modelProblem, modelsKey, selectFrame, startText, useStore } from '../store'
 import { TestEditor } from './TestTab'
 import { Spinner } from './ui'
 
@@ -25,26 +25,28 @@ export default function RunCard() {
   )
 }
 
-/** The Task brick's words, editable here too. */
+/** The Task's words (or a Conversation's messages, one per line), editable here too. */
 function TaskBox() {
-  const task = useStore((s) => s.nodes.find((n) => n.data.kind === 'Task'))
+  const task = useStore((s) => s.nodes.find((n) => n.data.kind === 'Task' || n.data.kind === 'Conversation'))
   const update = useStore((s) => s.updateParams)
-  const text = String(task?.data.params.task ?? '')
+  const chat = task?.data.kind === 'Conversation'
+  const key = chat ? 'messages' : 'task'
+  const text = String(task?.data.params[key] ?? '')
   const [draft, setDraft] = useState(text)
   const [prev, setPrev] = useState(text)
   if (prev !== text) {
     setPrev(text)
     setDraft(text)
   }
-  if (!task) return <div className="rc-note">Add a Task brick: it holds what you ask the agent.</div>
+  if (!task) return <div className="rc-note">Add a Task or a Conversation: it holds what you ask the agent.</div>
   return (
     <textarea
       className="plain rc-task"
-      rows={3}
+      rows={chat ? 4 : 3}
       value={draft}
-      placeholder="What should the agent do?"
+      placeholder={chat ? 'What the person says, one message per line' : 'What should the agent do?'}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => draft !== text && update(task.id, { task: draft })}
+      onBlur={() => draft !== text && update(task.id, { [key]: draft })}
     />
   )
 }
@@ -63,14 +65,14 @@ function LivePanel() {
     return m ? `${m.data.params.provider}\n${m.data.params.model}` : ''
   })
   const checkWords = useStore((s) => {
-    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
+    const task = startText(s.nodes)
     const c = s.project?.checks
     return c ? (c.task === task ? c.words : 'changed') : ''
   })
   const [paidOk, setPaidOk] = useState(false)
   const testTryAll = useStore((s) => s.testTry)
   const selTurn = useStore((s) => s.selTurn)
-  const task = useStore((s) => String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? ''))
+  const task = useStore((s) => startText(s.nodes))
   const { runLive, stopLive, answerLive, setPlayer } = useStore.getState()
 
   const model = modelKey ? { provider: modelKey.split('\n')[0], name: modelKey.split('\n')[1] } : null
@@ -99,7 +101,8 @@ function LivePanel() {
   const start = runs[0]?.events[0]
   const forkFrom = start?.type === 'run_started' ? start.from_turn : undefined
   const forkEdits = start?.type === 'run_started' ? (start.edits?.length ?? 0) : 0
-  const turns = frame?.live ? frame.now.turn : 0
+  const before = frame?.live ? turnsBefore(frame.run, frame.clock) : 0 // in a Conversation, the limit is per message
+  const turns = frame?.live ? frame.now.turn - before : 0
   const maxTurns = frame?.live ? frame.run.maxTurns : 8
   const end = frame?.live ? frame.run.end : null
 
@@ -204,7 +207,7 @@ function LivePanel() {
       {me && me.status !== 'queued' && (
         <div className="rc-bars">
           <div className="rc-bar-row">
-            <span>Turns</span>
+            <span>{before ? 'Turns, this message' : 'Turns'}</span>
             <div className="limitbar">
               <span style={{ width: `${Math.min(100, (turns / maxTurns) * 100)}%` }} />
             </div>

@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, db, store, testing
 from .bricks import catalog
-from .graph import CompileError, analyze
+from .graph import CompileError, analyze, conversation_messages
 from .experiments import experiments, sentences
 from .jobs import design_hash, manager
 from .runtime.fork import ForkError, apply_edits, label, state_before
@@ -158,6 +158,12 @@ def fork(body: dict = Body(...)) -> dict:
     except ForkError as e:
         bad(str(e))
     _, draw = _source_events(body.get("source") or {})
+    start = next((x for x in graph.get("nodes", []) if x.get("type") in ("Task", "Conversation")), None)
+    if start and start["type"] == "Conversation":
+        have = len(conversation_messages(start.get("params", {})))
+        if st.get("exchange", 0) >= have:
+            bad(f"That turn answered message {st['exchange'] + 1}, but the Conversation now has {have} "
+                f"message{'s' if have != 1 else ''}. Put the message back, or pick an earlier turn.")
     n = max(1, min(20, int(body.get("n", 1))))
     resume = {**st, "turn": int(body.get("turn", 1)) - 1, "source": body.get("source"), "edits": body.get("edits") or []}
     try:

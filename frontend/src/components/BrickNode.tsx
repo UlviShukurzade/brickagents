@@ -1,7 +1,7 @@
 import { memo } from 'react'
 import { Handle, Position, type NodeProps } from '@xyflow/react'
 import { dotClass, fmtTok, portsOf, segBrick, selectFrame, useStore, type BrickNode as BrickNodeT, type Frame } from '../store'
-import { argsText, historyParts, partBg, partsScaled, stopWords, type ModelSeg, type ScaledPart, type Seg } from '../player'
+import { argsText, historyParts, partBg, partsScaled, stopWords, turnsBefore, type ModelSeg, type ScaledPart, type Seg } from '../player'
 import type { PortSpec } from '../api'
 
 const SIDE = { top: Position.Top, bottom: Position.Bottom, left: Position.Left, right: Position.Right }
@@ -125,6 +125,79 @@ function MemoryLive({ f, model }: { f: Frame; model: string | null }) {
   )
 }
 
+const lines = (v: unknown) =>
+  String(v ?? '')
+    .split('\n')
+    .map((x) => x.trim())
+    .filter(Boolean)
+
+/** A Conversation: the person's messages, the one being answered now picked out. */
+function ConversationLive({ f, p }: { f: Frame | null; p: Record<string, unknown> }) {
+  const msgs = f ? lines(f.run.task) : lines(p.messages)
+  const said = f ? [...f.run.segs].reverse().find((s) => s.kind === 'said' && s.start <= f.clock) : undefined
+  const cur = said?.kind === 'said' ? said.index : -1
+  if (!msgs.length) return <div className="b-sub">No messages yet</div>
+  return (
+    <div className="b-msgs">
+      {msgs.slice(0, 5).map((m, i) => (
+        <div key={i} className={`b-msg ${i === cur ? 'now' : i < cur ? 'past' : ''}`}>
+          <span className="b-msg-n">{i + 1}</span>
+          <span className="b-msg-t">{m}</span>
+        </div>
+      ))}
+      {msgs.length > 5 && <div className="b-sub">+{msgs.length - 5} more</div>}
+    </div>
+  )
+}
+
+/** What a Check looks at, in a few words. */
+function checkSummary(p: Record<string, unknown>): string {
+  if (p.checks === 'a model') return `A model answers: ${String(p.question || '…')}`
+  const bits = [
+    ...lines(p.must_contain).map((w) => `has “${w}”`),
+    ...lines(p.must_not_contain).map((w) => `no “${w}”`),
+    p.json ? 'valid JSON' : '',
+    Number(p.max_words) ? `at most ${p.max_words} words` : '',
+  ].filter(Boolean)
+  return bits.length ? bits.join(' · ') : 'Nothing to check yet'
+}
+
+/** The passages a Documents brick's search pasted in, on the turn shown. */
+function DocumentsLive({ f, id, p }: { f: Frame; id: string; p: Record<string, unknown> }) {
+  const readers = useStore((s) => s.edges.filter((e) => e.source === id && e.targetHandle === 'knowledge').map((e) => e.target).join(','))
+  const pool = String(p.documents ?? '')
+    .split(/\n\s*\n/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  const seg = [...f.run.segs].reverse().find((s): s is ModelSeg => s.kind === 'model' && s.start <= f.clock && readers.split(',').includes(segBrick(f, s) ?? ''))
+  if (!seg || !seg.sent.found) return null
+  const found = seg.sent.found
+  // the passages exactly as that turn was sent them (the documents may have changed since)
+  const pasted = (seg.sent.parts.find((x) => x.kind === 'documents')?.text ?? '').split('\n').filter((l) => /^\[\d+\] /.test(l))
+  return (
+    <div className="b-live">
+      {found.length ? (
+        <>
+          <span className="now">Pasted {found.length}</span> of {pool.length} for turn {seg.turn}:
+          {pasted.map((l, k) => (
+            <div key={k} className="b-passage">
+              {l.slice(0, 74)}
+              {l.length > 74 ? '…' : ''}
+            </div>
+          ))}
+        </>
+      ) : (
+        <>
+          <span className="now">Nothing matched</span> on turn {seg.turn}
+        </>
+      )}
+    </div>
+  )
+}
+
+/** "turn 7 of max 8", or in a Conversation "turn 7 (2 of 8 for this message)". */
+const turnBadge = (turn: number, before: number, max: number) => (before ? `turn ${turn} (${turn - before} of ${max} for this message)` : `turn ${turn} of max ${max}`)
+
 function summary(kind: string, p: Record<string, unknown>): string {
   switch (kind) {
     case 'Model':
@@ -157,18 +230,18 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
     const { now, clock, run } = f
     const a = now.active
     if (!now.done && a && segBrick(f, a) === id && a.kind !== 'done') glow = 'playing'
-    if (data.kind === 'Task' && clock < 0.4 && !now.done) glow = 'playing'
+    if ((data.kind === 'Task' || data.kind === 'Conversation') && clock < 0.4 && !now.done) glow = 'playing'
     if (data.kind === 'Stop' && run.finished && now.done && segBrick(f, run.segs[run.segs.length - 1]) === id)
       glow = run.end.stop_reason === 'answered' && run.end.passed !== false ? 'done-good' : 'done-bad'
     if (data.kind === 'Model') {
       const ms = lastModelOf(f, id)
-      if (ms) badge = `turn ${ms.turn} of max ${run.maxTurns}`
+      if (ms) badge = turnBadge(ms.turn, turnsBefore(run, ms.start), run.maxTurns)
     }
     if (data.kind === 'Specialist') {
       // how often it was asked: once per call, each a fresh start
       const k = mine(f, id).filter((s) => s.kind === 'tool').length
       const ms = lastModelOf(f, id)
-      if (ms && !now.done && now.active?.brick === id) badge = `turn ${ms.turn} of max ${run.maxTurns}`
+      if (ms && !now.done && now.active?.brick === id) badge = turnBadge(ms.turn, turnsBefore(run, ms.start), run.maxTurns)
       else if (k) badge = `asked ×${k}`
     }
     if (data.kind === 'Tool') {
@@ -185,6 +258,7 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
   const sides: Record<string, PortSpec[]> = {}
   ports.forEach((x) => (sides[x.side] ||= []).push(x))
   const routeSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'route') : undefined
+  const checkSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'check') : undefined
   const humanSeg = f ? [...mine(f, id)].reverse().find((s) => s.kind === 'waiting' || s.kind === 'human') : undefined
 
   return (
@@ -228,6 +302,46 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
             {p.task ? `“${p.task}”` : 'No task yet'}
           </div>
         )}
+        {data.kind === 'Conversation' && <ConversationLive f={f} p={p} />}
+        {data.kind === 'Documents' && (
+          <>
+            <div className="b-title">
+              {
+                String(p.documents ?? '')
+                  .split(/\n\s*\n/)
+                  .filter((x) => x.trim()).length
+              }{' '}
+              passages
+            </div>
+            <div className="b-sub">The best {String(p.top)} are pasted in, each turn</div>
+            {f && <DocumentsLive f={f} id={id} p={p} />}
+          </>
+        )}
+        {data.kind === 'Check' && (
+          <>
+            <div className="b-sub" style={{ color: 'var(--text)' }}>
+              {checkSummary(p)}
+            </div>
+            {checkSeg?.kind === 'check' && (
+              <div className="b-live">
+                {checkSeg.check.passed ? (
+                  <span className="now" style={{ color: 'var(--good)' }}>
+                    Passed
+                  </span>
+                ) : (
+                  <span className="now" style={{ color: 'var(--bad)' }}>
+                    Failed
+                  </span>
+                )}
+                {!checkSeg.check.passed && <>: {checkSeg.check.reason}</>}
+                <span className="muted">
+                  {' '}
+                  · {checkSeg.check.feedback ? `sent back, try ${checkSeg.check.fails + 1} of ${checkSeg.check.tries}` : checkSeg.check.passed ? '' : 'the run ends'}
+                </span>
+              </div>
+            )}
+          </>
+        )}
         {data.kind === 'Model' && (
           <>
             <div className="b-title">{String(p.model || 'Choose a model')}</div>
@@ -259,10 +373,12 @@ function BrickView({ id, data, selected }: NodeProps<BrickNodeT>) {
         )}
         {data.kind === 'Router' && (
           <>
+            <div className="b-decides">{p.decides === 'a model' ? <>a model decides · <span className="mono">{String(p.model || 'choose one')}</span></> : 'a rule decides: words to look for'}</div>
             <div className="b-sub">{ports.filter((x) => x.dir === 'out').map((x) => x.label).join(' · ')}</div>
             {routeSeg?.kind === 'route' && (
               <div className="b-live">
                 Went <span className="now">{routeSeg.route}</span>
+                {routeSeg.by === 'model' && <span className="muted"> · the model said “{(routeSeg.reply ?? '').slice(0, 40)}”</span>}
               </div>
             )}
           </>

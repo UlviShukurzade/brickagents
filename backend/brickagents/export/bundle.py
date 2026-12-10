@@ -20,7 +20,7 @@ from ..providers import Provider, ProviderError, Reply, for_model
 from ..runtime.keys import request_key
 from ..runtime.runner import run_to_list
 from ..templates import get_template, recordings
-from .plain import _needs, plain_files
+from .plain import _needs, plain_files, uses_model
 from .state import comparable
 
 PAID_BASES = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com"}
@@ -225,7 +225,7 @@ def bundle_files(graph: dict, name: str, project: dict | None = None) -> tuple[d
     from ..graph import compile_plan
     runs = recorded_runs(graph, project)
     plan = compile_plan(graph)
-    who = {mid: who_for(n["params"]) for mid, n in plan["nodes"].items() if n["type"] in ("Model", "Specialist")}
+    who = {mid: who_for(n["params"]) for mid, n in plan["nodes"].items() if uses_model(n)}
     files = plain_files(graph, name)
     files["tests/__init__.py"] = ""
     files["tests/conftest.py"] = ("import sys\nfrom pathlib import Path\n\n"

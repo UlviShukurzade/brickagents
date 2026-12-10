@@ -14,12 +14,12 @@ import re
 
 from .. import providers
 from ..graph import compile_plan
-from ..runtime import checks, context, keys, rules, tools
+from ..runtime import checks, context, keys, knowledge, rules, tools
 from . import loop, state
 
 # copied into brick_agents/ as they are; only their imports of each other change
 COPIED = {"providers.py": providers, "context.py": context, "tools.py": tools, "checks.py": checks,
-          "keys.py": keys, "rules.py": rules, "state.py": state}
+          "keys.py": keys, "rules.py": rules, "state.py": state, "knowledge.py": knowledge}
 _REWRITE = [("from ..providers import", "from .providers import"), ("from ..runtime.", "from .")]
 
 
@@ -32,11 +32,17 @@ def copy_module(mod) -> str:
     return src
 
 
+def uses_model(n: dict) -> bool:
+    """Does this brick call a model: a Model, a Specialist, or a Router or Check that a model decides?"""
+    return (n["type"] in ("Model", "Specialist") or (n["type"] == "Router" and n["params"].get("decides") == "a model")
+            or (n["type"] == "Check" and n["params"].get("checks") == "a model"))
+
+
 def _needs(plan: dict) -> str:
     """What has to be running for the agent to work, in plain words."""
     seen = []
     for n in plan["nodes"].values():
-        if n["type"] not in ("Model", "Specialist"):
+        if not uses_model(n):
             continue
         p = n["params"]
         where = {"lmstudio": "LM Studio, with {m} loaded or downloaded", "ollama": "Ollama, with {m} pulled",
@@ -56,7 +62,8 @@ def _order(plan: dict) -> list[str]:
             continue
         out.append(nid)
         n = plan["nodes"][nid]
-        todo += [n.get("answer"), n.get("next"), *(n.get("routes") or {}).values(), n.get("approve"), n.get("reject")]
+        todo += [n.get("answer"), n.get("next"), *(n.get("routes") or {}).values(), n.get("approve"), n.get("reject"),
+                 n.get("pass"), n.get("retry")]
     return out
 
 
@@ -66,8 +73,12 @@ def _label(n: dict) -> str:
             "Stop": "Stop"}.get(n["type"], n["type"])
 
 
-def _flow(plan: dict) -> list[str]:
-    """The path from brick to brick, written out for this design."""
+def _flow(plan: dict, pad: str = "") -> list[str]:
+    """The path from brick to brick, written out for this design (pad: extra indent, inside a conversation)."""
+    return [pad + line if line else line for line in _flow_lines(plan)]
+
+
+def _flow_lines(plan: dict) -> list[str]:
     lines = []
     for i, nid in enumerate(_order(plan)):
         n = plan["nodes"][nid]
@@ -76,10 +87,38 @@ def _flow(plan: dict) -> list[str]:
         if n["type"] == "Model":
             lines += [f"                answer = message = model_loop(r, {nid!r}, message)",
                       f"                step = {n['answer']!r}"]
+        elif n["type"] == "Router" and n["params"].get("decides") == "a model":
+            lines += [f"                reply = ask_model(r, {nid!r}, message, \"route\")      # a model reads it and picks",
+                      f"                route = route_from_reply(BRICKS[{nid!r}][\"params\"], reply)",
+                      f"                step = {n['routes']!r}[route]",
+                      f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step, by=\"model\", reply=reply)"]
         elif n["type"] == "Router":
-            lines += [f"                route = route_for(BRICKS[{nid!r}][\"params\"], message)",
+            lines += [f"                route = route_for(BRICKS[{nid!r}][\"params\"], message)     # a rule: words to look for",
                       f"                step = {n['routes']!r}[route]",
                       f"                r.emit(\"routed\", brick={nid!r}, route=route, target=step)"]
+        elif n["type"] == "Check":
+            by_model = n["params"].get("checks") == "a model"
+            tries = int(n["params"].get("tries", 2))
+            lines += [(f"                ok, reason = verdict_from_reply(ask_model(r, {nid!r}, message, \"check\"))     # a model judges it"
+                       if by_model else f"                ok, reason = check_rule(BRICKS[{nid!r}][\"params\"], message)     # a rule: look at the words"),
+                      f"                fails = r.fails[{nid!r}] = r.fails.get({nid!r}, 0) + (not ok)",
+                      f"                seen = {{\"brick\": {nid!r}, \"passed\": ok, \"reason\": reason, \"by\": {'model' if by_model else 'rule'!r}, "
+                      f"\"fails\": fails, \"tries\": {tries}}}",
+                      "                if ok:",
+                      "                    r.emit(\"checked\", **seen)",
+                      f"                    step = {n['pass']!r}"]
+            if n.get("retry") is None:
+                lines += ["                else:                                 # nothing to send it back to: the run ends",
+                          "                    r.emit(\"checked\", **seen)",
+                          "                    stop, step = \"check_failed\", None"]
+            else:
+                lines += [f"                elif fails >= {tries}:                         # out of tries: the run ends",
+                          "                    r.emit(\"checked\", **seen)",
+                          "                    stop, step = \"check_failed\", None",
+                          "                else:                                 # the reason goes back, and it tries again",
+                          "                    message = f\"Your answer wasn't accepted: {reason.rstrip('.')}. Try again.\"",
+                          "                    r.emit(\"checked\", **seen, feedback=message)",
+                          f"                    step = {n['retry']!r}"]
         elif n["type"] == "HumanCheck":
             lines += [f"                r.emit(\"waiting\", brick={nid!r}, show=message)",
                       f"                ok = ask_human({nid!r}, message)",
@@ -116,19 +155,52 @@ what it is sent on each turn, and the built-in tools.
 def render_agent(graph: dict, name: str) -> str:
     plan = compile_plan(graph)
     nodes = plan["nodes"]
-    task = next((n["params"].get("task", "") for n in nodes.values() if n["type"] == "Task"), "")
+    start = next(n for n in nodes.values() if n["type"] in ("Task", "Conversation"))
+    chat = start["type"] == "Conversation"
+    task = ("\n".join(m.strip() for m in str(start["params"].get("messages", "")).splitlines() if m.strip())
+            if chat else start["params"].get("task", ""))
     stops = [int(n["params"].get("max_turns", 8)) for n in nodes.values() if n["type"] == "Stop"]
     has = {n["type"] for n in nodes.values()}
+    routers = [n for n in nodes.values() if n["type"] == "Router"]
+    by_rule = any(n["params"].get("decides") != "a model" for n in routers)
+    by_model = any(n["params"].get("decides") == "a model" for n in routers)
+    checks = [n for n in nodes.values() if n["type"] == "Check"]
+    check_rules = any(n["params"].get("checks") != "a model" for n in checks)
+    check_model = any(n["params"].get("checks") == "a model" for n in checks)
     imports = ["from __future__ import annotations", "",
                "from brick_agents import context",
+               "from brick_agents.knowledge import passages, search",
                "from brick_agents.providers import ProviderError, for_model",
-               "from brick_agents.rules import looks_like_text_tool_call, " + ("route_for, " if "Router" in has else "") + "spec_of",
+               "from brick_agents.rules import looks_like_text_tool_call, " + ("route_for, " if by_rule else "")
+               + ("check_rule, " if check_rules else "") + ("judge_instructions, verdict_from_reply, " if check_model else "")
+               + ("route_from_reply, " if by_model else "") + ("route_instructions, " if by_model or check_model else "")
+               + ("judge_instructions, " if by_model and not check_model else "") + "spec_of",
                "from brick_agents.state import RunState, TurnLimit",
                "from brick_agents.tools import check_args, run_tool"]
-    bricks = {nid: n for nid, n in nodes.items() if n["type"] != "Task"}
+    bricks = {nid: n for nid, n in nodes.items() if n["type"] not in ("Task", "Conversation")}
+    if chat:
+        body = ["    messages = [m.strip() for m in task.splitlines() if m.strip()]     # what the person says, one per line",
+                "    r.emit(\"run_started\", task_text=\"\\n\".join(messages), draw=draw, max_turns=MAX_TURNS, dry_run=dry_run)",
+                "    answer, stop = None, \"answered\"",
+                "    try:",
+                "        for index, said in enumerate(messages):     # each message runs from the start; the models remember",
+                "            r.turn0, r.fails = r.turn, {}",
+                "            r.emit(\"user_said\", message=said, index=index, of=len(messages))",
+                "            r.stop_brick = None",
+                "            step, message = START, said",
+                "            while step:",
+                *_flow(plan, "    "),
+                "            if stop != \"answered\":",
+                "                break"]
+    else:
+        body = ["    r.emit(\"run_started\", task_text=task, draw=draw, max_turns=MAX_TURNS, dry_run=dry_run)",
+                "    step, message, answer, stop = START, task, None, \"answered\"",
+                "    try:",
+                "        while step:",
+                *_flow(plan)]
     out = [AGENT_DOC.format(name=name, needs=_needs(plan)).rstrip(), "", *imports, "",
            "# ---------------------------------------------------------------- the design",
-           f"TASK = {task!r}",
+           (f"TASK = {task!r}{'  # what the person says, one message per line' if chat else ''}"),
            f"START = {plan['start']!r}{' ' * 10}# where a run goes first, after the task",
            f"MAX_TURNS = {min(stops) if stops else 8}{' ' * 14}# the Stop brick's turn limit: model turns, counted across all models",
            "",
@@ -138,6 +210,7 @@ def render_agent(graph: dict, name: str) -> str:
            "# ---------------------------------------------------------------- the loop every model goes round",
            inspect.getsource(loop.model_loop).rstrip(),
            "", "",
+           *([inspect.getsource(loop.ask_model).rstrip(), "", ""] if by_model or check_model else []),
            "# ---------------------------------------------------------------- the path from brick to brick",
            "def run(task: str = TASK, *, draw: int = 1, dry_run: bool = True, ask_human=None, provider_for=for_model,",
            "        now: str | None = None, expect: dict | None = None, on_step=None) -> RunState:",
@@ -148,11 +221,7 @@ def render_agent(graph: dict, name: str) -> str:
            "    ask_human = ask_human or ask_in_terminal",
            "    r = RunState(BRICKS, max_turns=MAX_TURNS, draw=draw, dry_run=dry_run, provider_for=provider_for, now=now,",
            "                 on_step=on_step)",
-           "    r.emit(\"run_started\", task_text=task, draw=draw, max_turns=MAX_TURNS, dry_run=dry_run)",
-           "    step, message, answer, stop = START, task, None, \"answered\"",
-           "    try:",
-           "        while step:",
-           *_flow(plan),
+           *body,
            "    except TurnLimit:",
            "        stop = \"turn_limit\"",
            "    except ProviderError as e:",

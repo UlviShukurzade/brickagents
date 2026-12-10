@@ -34,10 +34,12 @@ class RunState:
         self.histories: dict[str, list[dict]] = {}     # each conversation: a model's own, or one ask of a specialist
         self.providers: dict[str, Provider] = {}
         self.turn = 0
+        self.turn0 = 0                                   # the turn count when the current message arrived
         self.totals = {"prompt_tokens": 0, "completion_tokens": 0, "model_ms": 0, "tool_calls": 0,
                        "invalid_tool_calls": 0, "text_tool_calls": 0, "dry": 0}
         self.called: list[str] = []
         self.asked: dict[str, int] = {}                # how many times each specialist has been asked
+        self.fails: dict[str, int] = {}                # how many times each Check has failed, for the current message
         self.events: list[dict] = []
         self.stop_brick: str | None = None
         self.t0 = time.monotonic()
@@ -60,8 +62,9 @@ class RunState:
         """The last step: why the run stopped, its answer, and (with checks) whether it was right."""
         final = answer if stop == "answered" else None
         verdict = check(expect, final, self.called, self.turn) if expect else {"passed": None, "reasons": []}
-        if expect and stop in ("turn_limit", "rejected"):
-            verdict = {"passed": False, "reasons": ["it hit the turn limit" if stop == "turn_limit" else "a person said no"]}
+        if expect and stop in ("turn_limit", "rejected", "check_failed"):
+            verdict = {"passed": False, "reasons": [{"turn_limit": "it hit the turn limit", "rejected": "a person said no",
+                                                     "check_failed": "its answer never passed the Check"}[stop]]}
         elif stop in ("error", "stopped"):
             verdict = {"passed": None, "reasons": []}
         return self.emit("run_finished", stop_reason=stop, answer=final, passed=verdict["passed"],

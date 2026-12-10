@@ -39,8 +39,12 @@ def slots_for(graph: dict) -> threading.Semaphore:
         return _SLOTS["test"]
     # specialists count too: one model on this computer is enough to make the whole run share its GPU
     asked = {e.get("target") for e in graph.get("edges", []) if e.get("targetHandle") == "asked"}
-    kinds = {n.get("params", {}).get("provider", "lmstudio") for n in graph.get("nodes", [])
-             if n.get("type") == "Model" or (n.get("type") == "Specialist" and n.get("id") in asked)} or {"lmstudio"}
+    p = lambda n: n.get("params", {})  # noqa: E731
+    calls = [n for n in graph.get("nodes", []) if n.get("type") == "Model"
+             or (n.get("type") == "Specialist" and n.get("id") in asked)
+             or (n.get("type") == "Router" and p(n).get("decides") == "a model")
+             or (n.get("type") == "Check" and p(n).get("checks") == "a model")]
+    kinds = {p(n).get("provider", "lmstudio") for n in calls} or {"lmstudio"}
     return _SLOTS["local" if kinds & {"lmstudio", "ollama"} else "cloud"]
 
 

@@ -28,9 +28,20 @@ def _args_text(args) -> str:
     return ", ".join(f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in args.items())
 
 
+CHECK_SAYS = "Your answer wasn't accepted:"     # how a Check's message starts (the runner writes it)
+
+
+def query_of(history: list[dict]) -> str:
+    """What a Documents search looks for: the latest message to the model that isn't a Check sending an answer back."""
+    users = [str(m.get("content") or "") for m in history if m.get("role") == "user"]
+    own = [u for u in users if not u.startswith(CHECK_SAYS)]
+    return (own or users or [""])[-1]
+
+
 def _part(m: dict, first: bool, opening: str = "Task") -> dict:
     if m["role"] == "user":
-        return {"kind": "task" if first else "user", "label": opening if first else "Message", "text": m["content"]}
+        later = "Sent back by the Check" if str(m["content"]).startswith(CHECK_SAYS) else "Message"
+        return {"kind": "task" if first else "user", "label": opening if first else later, "text": m["content"]}
     if m["role"] == "assistant":
         calls = "; ".join(f"{c['name']}({_args_text(c['arguments'])})" for c in m.get("tool_calls") or [])
         text = " ".join(x for x in [m.get("content") or "", f"→ {calls}" if calls else ""] if x)
@@ -65,14 +76,27 @@ def keep(history: list[dict], memory: dict | None, budget: int | None = None) ->
     return kept, history[: len(history) - len(kept)]
 
 
+def found_text(found: list[str]) -> str:
+    """The passages a Documents brick's search picked, as the model is sent them."""
+    if not found:
+        return "From the documents: nothing matched this message."
+    return "From the documents (the passages that best match the latest message):\n" + "\n".join(
+        f"[{i + 1}] {p}" for i, p in enumerate(found))
+
+
 def build(instructions: str, tools: list[dict], history: list[dict], memory: dict | None, limit: int = 8192,
-          opening: str = "Task"):
+          opening: str = "Task", found: list[str] | None = None):
     """Returns (messages to send, parts as sent, parts that were cut). opening: what the first message is called
-    (a specialist's first message is the request it was asked, not the task)."""
-    budget = limit - REPLY_ROOM - est_tokens(instructions) - (est_tokens(json.dumps(tools)) if tools else 0)
+    (a specialist's first message is the request it was asked, not the task). found: passages from a Documents
+    brick, pasted after the instructions (None: the model has no documents)."""
+    docs = found_text(found) if found is not None else ""
+    system = instructions + ("\n\n" + docs if docs and instructions else docs)
+    budget = limit - REPLY_ROOM - est_tokens(system) - (est_tokens(json.dumps(tools)) if tools else 0)
     kept, cut = keep(history, memory, max(0, budget))
-    messages = [{"role": "system", "content": instructions}, *kept]
+    messages = [{"role": "system", "content": system}, *kept]
     parts = [{"kind": "instructions", "label": "Instructions", "text": instructions, "tokens": est_tokens(instructions)}]
+    if found is not None:
+        parts.append({"kind": "documents", "label": "From the documents", "text": docs, "tokens": est_tokens(docs)})
     if tools:
         parts.append({"kind": "tools", "label": "Tool descriptions", "text": tool_summary(tools),
                       "tokens": est_tokens(json.dumps(tools))})

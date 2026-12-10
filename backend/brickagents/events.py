@@ -101,6 +101,25 @@ class Routed(_Event):
     type: Literal["routed"]
     route: str
     target: str
+    by: str | None = None           # "model": a model picked the way out
+    reply: str | None = None        # what that model said
+
+
+class UserSaid(_Event):
+    type: Literal["user_said"]      # a Conversation's next message arrives
+    message: str
+    index: int = 0
+    of: int = 1
+
+
+class Checked(_Event):
+    type: Literal["checked"]        # a Check looked at an answer
+    passed: bool
+    reason: str = ""
+    by: str = "rule"
+    fails: int = 0
+    tries: int = 1
+    feedback: str | None = None     # what was sent back to the model, when it failed and may try again
 
 
 class Waiting(_Event):
@@ -121,7 +140,7 @@ class Error(_Event):
 
 class RunFinished(_Event):
     type: Literal["run_finished"]
-    stop_reason: str                # answered | turn_limit | error | stopped | rejected
+    stop_reason: str                # answered | turn_limit | error | stopped | rejected | check_failed
     answer: str | None = None
     passed: bool | None = None
     reasons: list[str] = []
@@ -129,8 +148,8 @@ class RunFinished(_Event):
     seconds: float = 0
 
 
-Event = Annotated[Union[RunStarted, StepStarted, Sent, ModelCallFinished, ToolCalled, Routed, Waiting, Human, Error,
-                        RunFinished],
+Event = Annotated[Union[RunStarted, StepStarted, Sent, ModelCallFinished, ToolCalled, Routed, UserSaid, Checked, Waiting,
+                        Human, Error, RunFinished],
                   Field(discriminator="type")]
 _events = TypeAdapter(list[Event])
 

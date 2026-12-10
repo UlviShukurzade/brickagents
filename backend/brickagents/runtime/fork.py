@@ -27,9 +27,10 @@ def _entry(hist: list[dict], message: str | None) -> None:
 def state_before(events: list[dict], turn: int, first_model: str) -> dict:
     """Everything the runner knew just before turn `turn`'s model call.
 
-    Returns {brick, histories, called, asked, prefix}: the model brick that takes turn `turn`, every
-    history (by thread: a model's own, or one call of a specialist), the tools used so far, how often
-    each specialist was asked, and the events before that turn (to show as replayed).
+    Returns {brick, histories, called, asked, prefix, exchange, turn0}: the model brick that takes turn
+    `turn`, every history (by thread: a model's own, or one call of a specialist), the tools used so far,
+    how often each specialist was asked, the events before that turn (to show as replayed), and, in a
+    conversation, which message it was answering and the turn count when that message arrived.
     """
     start = next((e for e in events if e["type"] == "run_started"), None)
     if start is None:
@@ -40,6 +41,8 @@ def state_before(events: list[dict], turn: int, first_model: str) -> dict:
     message = start.get("task_text", "")
     current: str | None = None
     prefix: list[dict] = []
+    exchange, turn0, last_turn = 0, 0, 0
+    fails: dict[str, int] = {}
 
     def thread_of(e: dict) -> str:
         return e.get("thread") or e.get("brick") or first_model
@@ -49,15 +52,30 @@ def state_before(events: list[dict], turn: int, first_model: str) -> dict:
         if kind in ("run_started", "run_finished"):
             continue
         if kind in ("step_started", "sent") and e.get("node", "model") == "model" and e.get("turn") == turn:
+            if e.get("purpose"):
+                what = "a Router choosing a way out" if e["purpose"] == "route" else "a Check judging an answer"
+                raise ForkError(f"That turn is {what}. Running again from it isn't possible yet: pick a turn of a model.")
             if e.get("parent"):
                 raise ForkError("Running again from inside a specialist isn't possible yet. "
                                 "Pick a turn of the model that asked it.")
             brick = e.get("brick") or first_model
             if thread_of(e) != current:
                 _entry(histories.setdefault(thread_of(e), []), message)
-            return {"brick": brick, "histories": histories, "called": called, "asked": asked, "prefix": prefix}
+            return {"brick": brick, "histories": histories, "called": called, "asked": asked, "prefix": prefix,
+                    "exchange": exchange, "turn0": turn0, "fails": fails}
         prefix.append(e)
-        if kind == "sent":
+        if isinstance(e.get("turn"), int):
+            last_turn = max(last_turn, e["turn"])
+        if e.get("purpose"):                  # a Router's (or a Check's) own model call: not part of any conversation
+            continue
+        if kind == "user_said":               # the person's next message: it goes to the first model, from the start
+            message, exchange, turn0, current = e.get("message", ""), int(e.get("index", 0)), last_turn, None
+            fails = {}
+        elif kind == "checked":
+            fails[e.get("brick") or ""] = int(e.get("fails", 0))
+            if e.get("feedback"):               # a Check sent the answer back, with its reason
+                message, current = e["feedback"], None
+        elif kind == "sent":
             t = thread_of(e)
             if t != current:                  # the run has reached a model: a new visit, or a specialist's fresh start
                 if e.get("asked") is not None and t not in histories:

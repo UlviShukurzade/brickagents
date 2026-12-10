@@ -5,11 +5,12 @@ wiring rules from it. Ports are typed:
   flow    the run moves along it (Task → Model → Stop, a Router's ways out, …)
   tools   a Model asks a Tool (or a Specialist) for something; the answer always comes back to that Model
   memory  a Memory brick decides what of the history a Model is sent
+  knowledge  a Documents brick's best passages are pasted into what a Model is sent
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 
 @dataclass
@@ -67,6 +68,16 @@ register(Kind(
     [P("task", "longtext", "", "The task", "The words the agent gets as its first message.")],
     [Port("next", "out", "flow", "bottom")], singleton=True))
 
+register(Kind(
+    "Conversation", "Conversation", "#7aa7c7",
+    "A person's messages, one after another. The agent answers each one before the next arrives, "
+    "and its models remember the earlier ones: as much as Memory keeps.",
+    [P("messages", "longtext", "", "What the person says",
+       "One message per line, in the order they send them. Each one runs the agent from the start, "
+       "and the models keep the conversation so far.")],
+    [Port("next", "out", "flow", "bottom")], singleton=True))
+
+
 def model_params(instructions_help: str) -> list[Param]:
     """What a model needs: where it runs, which one, its instructions and how it answers. Model and Specialist share them."""
     return [
@@ -90,6 +101,7 @@ register(Kind(
     model_params("The standing instructions it reads before everything else, on every turn."),
     [Port("in", "in", "flow", "top", many=True),
      Port("memory", "in", "memory", "left"),
+     Port("knowledge", "in", "knowledge", "left", "documents"),
      Port("tools", "out", "tools", "right", "asks for a tool", many=True),
      Port("answer", "out", "flow", "bottom", "answer")]))
 
@@ -120,7 +132,17 @@ register(Kind(
        "The model that asks it only knows it from this, like any tool. Change it and you change when it gets asked."),
      *model_params("Its own standing instructions. It never sees the instructions of the model that asks it.")],
     [Port("asked", "in", "tools", "left", "asked like a tool", many=True),
+     Port("knowledge", "in", "knowledge", "left", "documents"),
      Port("tools", "out", "tools", "right", "asks for a tool", many=True)]))
+
+register(Kind(
+    "Documents", "Documents", "#c8a27a",
+    "Text the agent can draw on. Each turn, the program searches it for the latest message and pastes the best "
+    "few passages into what the model is sent. The model never sees the rest.",
+    [P("documents", "longtext", "", "The documents",
+       "Paste the text. Each paragraph (separated by an empty line) is one passage the search can pick."),
+     P("top", "int", 2, "Passages each turn", "How many of the best-matching passages are pasted in.", min=1, max=10)],
+    [Port("out", "out", "knowledge", "right", "pasted in", many=True)]))
 
 register(Kind(
     "Memory", "Memory", "#ee6aa7",
@@ -134,11 +156,38 @@ register(Kind(
 
 register(Kind(
     "Router", "Router", "#8d9bb5",
-    "Sends the run one way or another, by a rule you write.",
-    [P("routes", "longtext", "refund: refund\nquestion: ?", "Ways out",
-       "One per line: a name, a colon, then words to look for in the last message. Anything else goes to 'otherwise'.")],
+    "Sends the run one way or another: by a rule you write, or by a model that reads the message and picks.",
+    [P("decides", "choice", "a rule", "Decides by",
+       "A rule looks for words: the same message always goes the same way. A model reads the message and picks "
+       "a way out: it understands more, and it can pick differently each time.", choices=["a rule", "a model"]),
+     P("routes", "longtext", "refund: refund\nquestion: ?", "Ways out",
+       "One per line: a name, a colon, then the words to look for (a rule) or what that way is for (a model). "
+       "Anything else goes to 'otherwise'."),
+     *[replace(p, show_if={"decides": ["a model"]}, **({"default": 0.0} if p.name == "temperature" else {}))
+       for p in model_params("") if p.name != "instructions"]],
     [Port("in", "in", "flow", "top", many=True), Port("otherwise", "out", "flow", "bottom", "otherwise")],
     dynamic_ports="routes"))
+
+register(Kind(
+    "Check", "Check", "#6cc49a",
+    "Looks at an answer before it goes on. If it passes, the run goes on. If not, the reason goes back to the "
+    "model, and it tries again.",
+    [P("checks", "choice", "a rule", "Checks by",
+       "A rule looks at the words: the same answer always gets the same verdict. A model answers your yes/no "
+       "question about it: it understands more, and it can judge differently each time.", choices=["a rule", "a model"]),
+     P("must_contain", "longtext", "", "Must contain", "Words or phrases it must include, one per line. Capitals don't matter.",
+       show_if={"checks": ["a rule"]}),
+     P("must_not_contain", "longtext", "", "Must not contain", "Words or phrases it must not include, one per line.",
+       show_if={"checks": ["a rule"]}),
+     P("json", "bool", False, "Must be valid JSON", "For answers another program will read.", show_if={"checks": ["a rule"]}),
+     P("max_words", "int", 0, "At most this many words", "0 means no limit.", min=0, max=5000, show_if={"checks": ["a rule"]}),
+     P("question", "longtext", "", "The question", "A yes/no question about the answer, like: Does it say which day? "
+       "The model sees only the answer and this question.", show_if={"checks": ["a model"]}),
+     *[replace(p, show_if={"checks": ["a model"]}, **({"default": 0.0} if p.name == "temperature" else {}))
+       for p in model_params("") if p.name != "instructions"],
+     P("tries", "int", 2, "Tries", "How many times the answer may fail before the run gives up.", min=1, max=10)],
+    [Port("in", "in", "flow", "top", many=True), Port("pass", "out", "flow", "bottom", "pass"),
+     Port("retry", "out", "flow", "right", "try again")]))
 
 register(Kind(
     "HumanCheck", "Human check", "#dfe3ea",
@@ -150,7 +199,8 @@ register(Kind(
 register(Kind(
     "Stop", "Stop", "#5d6578",
     "Where the run ends: when the model answers, or when it reaches the turn limit.",
-    [P("max_turns", "int", 8, "Turn limit", "The run stops after this many model turns, finished or not.",
+    [P("max_turns", "int", 8, "Turn limit", "The run stops after this many model turns, finished or not. "
+       "In a Conversation, the limit is for each message.",
        min=1, max=100)],
     [Port("in", "in", "flow", "top", many=True)]))
 

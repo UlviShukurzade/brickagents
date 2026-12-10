@@ -129,6 +129,18 @@ export function fromFlow(nodes: BrickNode[], edges: Edge[]): Graph {
   }
 }
 
+/** What a run starts from, as text: a Task's words, or a Conversation's messages one per line (as the runner reads it). */
+export function startText(nodes: BrickNode[]): string {
+  const n = nodes.find((x) => x.data.kind === 'Task' || x.data.kind === 'Conversation')
+  if (!n) return ''
+  if (n.data.kind === 'Task') return String(n.data.params.task ?? '')
+  return String(n.data.params.messages ?? '')
+    .split('\n')
+    .map((m) => m.trim())
+    .filter(Boolean)
+    .join('\n')
+}
+
 export function defaults(spec: KindSpec | undefined): Record<string, unknown> {
   const p: Record<string, unknown> = {}
   spec?.params.forEach((x) => (p[x.name] = x.default))
@@ -264,6 +276,8 @@ export const useStore = create<State>((set, get) => ({
     const model = picked ?? nodes.find((n) => n.data.kind === 'Model')
     const wires: Edge[] = []
     const wire = (s: string, sh: string, t: string, th: string) => wires.push({ id: `e-${newId('w')}`, source: s, sourceHandle: sh, target: t, targetHandle: th })
+    const drop: string[] = [] // wires the new brick replaces
+    const moved: Record<string, number> = {} // bricks pushed down to make room
     const free = (nid: string, handle: string, dir: 'source' | 'target') =>
       !edges.some((e) => (dir === 'source' ? e.source === nid && e.sourceHandle === handle : e.target === nid && e.targetHandle === handle))
     let pos = position
@@ -286,16 +300,33 @@ export const useStore = create<State>((set, get) => ({
       } else if (kind === 'Stop') {
         pos = { x: m.x + 20, y: m.y + 300 }
         if (free(model.id, 'answer', 'source')) wire(model.id, 'answer', id, 'in')
-      } else if (kind === 'Task') {
+      } else if (kind === 'Task' || kind === 'Conversation') {
         pos = { x: m.x + 20, y: m.y - 190 }
         wire(id, 'next', model.id, 'in')
+      } else if (kind === 'Documents') {
+        pos = { x: m.x - 300, y: m.y - 40 }
+        if (free(model.id, 'knowledge', 'target')) wire(id, 'out', model.id, 'knowledge')
+      } else if (kind === 'Check') {
+        // between the model and wherever its answer went: the answer is checked first, a failure goes back to it
+        const was = edges.find((e) => e.source === model.id && e.sourceHandle === 'answer')
+        pos = { x: m.x + 20, y: m.y + 270 }
+        if (was) {
+          drop.push(was.id)
+          wire(id, 'pass', was.target, was.targetHandle ?? 'in')
+          moved[was.target] = 190
+        }
+        wire(model.id, 'answer', id, 'in')
+        wire(id, 'retry', model.id, 'in')
       } else if (kind === 'Model') {
         pos = { x: Math.max(...nodes.map((n) => n.position.x)) + 460, y: m.y }
       } else pos = { x: m.x + 20, y: m.y + 320 }
     }
     if (!pos) pos = kind === 'Model' ? { x: 280, y: 190 } : { x: 300, y: Math.max(0, ...nodes.map((n) => n.position.y)) + 200 }
     const node: BrickNode = { id, type: 'brick', position: pos, data: { kind, params }, selected: true }
-    set({ nodes: [...nodes.map((n) => ({ ...n, selected: false })), node], edges: [...edges, ...wires] })
+    set({
+      nodes: [...nodes.map((n) => ({ ...n, selected: false, position: moved[n.id] ? { ...n.position, y: n.position.y + moved[n.id] } : n.position })), node],
+      edges: [...edges.filter((e) => !drop.includes(e.id)), ...wires],
+    })
     return id
   },
 
@@ -343,12 +374,18 @@ export const useStore = create<State>((set, get) => ({
       // the next Model goes right of everything this one reaches (specialists' tools sit further out)
       column = Math.max(mx + MODEL_GAP, ...Object.values(pos).map((q) => q.x + 420))
       into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 }))
-      into(m.id, 'in').forEach((t) => nodes.find((n) => n.id === t)?.data.kind === 'Task' && (pos[t] ??= { x: mx + 20, y: 0 }))
+      into(m.id, 'knowledge').forEach((d) => (pos[d] ??= { x: mx - 300, y: 140 }))
+      into(m.id, 'in').forEach((t) => ['Task', 'Conversation'].includes(kindOf(t) ?? '') && (pos[t] ??= { x: mx + 20, y: 0 }))
       let y = 490
-      for (const next of out(m.id, 'answer')) {
-        if (pos[next]) continue
+      const below = [...out(m.id, 'answer')]
+      while (below.length) {
+        const next = below.shift()!
+        if (pos[next] || kindOf(next) === 'Model') continue
         pos[next] = { x: mx + 20, y }
         y += 170
+        // what follows a Check, a Router or a Human check goes right under it (a way back to a model doesn't)
+        const after = edges.filter((e) => e.source === next && e.sourceHandle !== 'retry').map((e) => e.target)
+        if (['Check', 'Router', 'HumanCheck'].includes(kindOf(next) ?? '')) below.unshift(...after)
       }
     })
     let spare = 0
@@ -386,7 +423,7 @@ export const useStore = create<State>((set, get) => ({
   checksNow: () => {
     // the template's check only applies to the task it was written for
     const s = get()
-    const task = String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? '')
+    const task = startText(s.nodes)
     return s.project?.checks && s.project.checks.task === task ? s.project.checks : null
   },
 
@@ -470,7 +507,7 @@ export const useStore = create<State>((set, get) => ({
     const s = get()
     if (!s.project || !s.pinned) return
     const checks = s.project.checks
-    const taskOf = (g: Graph) => String(g.nodes.find((n) => n.type === 'Task')?.params.task ?? '')
+    const taskOf = (g: Graph) => startText(toFlow(g).nodes)
     const checkFor = (g: Graph) => (checks && checks.task === taskOf(g) ? checks : null)
     const start = (graph: Graph) => api.startBatch({ graph, project_id: s.project!.id, n: s.runCount, dry_run: s.dryRun, fresh: false, checks: checkFor(graph) })
     try {
@@ -610,7 +647,7 @@ export const useStore = create<State>((set, get) => ({
 
 // ---------------------------------------------------------------- the player's view of the store
 /** Which brick a step belongs to, for recordings made before steps said so. */
-export type Fallback = { model: string | null; tools: Record<string, string>; stop: string | null }
+export type Fallback = { model: string | null; tools: Record<string, string>; stop: string | null; start: string | null }
 
 export type Frame = {
   title: string
@@ -625,7 +662,7 @@ export type Frame = {
 }
 
 function fallbackOf(nodes: BrickNode[], edges: Edge[]): Fallback {
-  const task = nodes.find((n) => n.data.kind === 'Task')
+  const task = nodes.find((n) => n.data.kind === 'Task' || n.data.kind === 'Conversation')
   const fed = task && edges.find((e) => e.source === task.id && e.sourceHandle === 'next')?.target
   const model = nodes.find((n) => n.id === fed && n.data.kind === 'Model')?.id ?? nodes.find((n) => n.data.kind === 'Model')?.id ?? null
   const tools: Record<string, string> = {}
@@ -638,7 +675,7 @@ function fallbackOf(nodes: BrickNode[], edges: Edge[]): Fallback {
     })
   const answer = edges.find((e) => e.source === model && e.sourceHandle === 'answer')?.target
   const stop = nodes.find((n) => n.id === answer && n.data.kind === 'Stop')?.id ?? nodes.find((n) => n.data.kind === 'Stop')?.id ?? null
-  return { model, tools, stop }
+  return { model, tools, stop, start: task?.id ?? null }
 }
 
 /** The brick a step belongs to. */
@@ -647,6 +684,7 @@ export function segBrick(f: Frame, seg: Seg): string | null {
   if (seg.kind === 'model') return f.fallback.model
   if (seg.kind === 'tool') return f.fallback.tools[seg.call.name] ?? null
   if (seg.kind === 'done') return f.fallback.stop
+  if (seg.kind === 'said') return f.fallback.start
   return null
 }
 
@@ -688,7 +726,13 @@ export const dotClass = (r: Run, done: boolean) =>
  * A plain string, for selectors. */
 export const modelsKey = (s: { nodes: BrickNode[]; edges: Edge[] }) =>
   s.nodes
-    .filter((n) => n.data.kind === 'Model' || (n.data.kind === 'Specialist' && s.edges.some((e) => e.target === n.id && e.targetHandle === 'asked')))
+    .filter(
+      (n) =>
+        n.data.kind === 'Model' ||
+        (n.data.kind === 'Specialist' && s.edges.some((e) => e.target === n.id && e.targetHandle === 'asked')) ||
+        (n.data.kind === 'Router' && n.data.params.decides === 'a model') ||
+        (n.data.kind === 'Check' && n.data.params.checks === 'a model'),
+    )
     .map((n) => [n.data.kind, String(n.data.params.name ?? ''), String(n.data.params.provider ?? 'lmstudio'), String(n.data.params.model ?? '')].join('\t'))
     .join('\n')
 
@@ -710,7 +754,7 @@ export function modelProblem(key: string, models: Availability | null, paidOk: b
     const where = models?.[m.provider]
     if (where && !where.ok) return where.help ?? `${m.provider} isn't reachable.`
     if (where?.ok && m.provider === 'lmstudio' && where.models.length && !where.models.includes(m.model))
-      return `LM Studio doesn't have ${m.model}. In ${m.kind === 'Specialist' ? `the specialist ${m.name}` : 'the Model brick'}, pick one it has: ${where.models.join(', ')}.`
+      return `LM Studio doesn't have ${m.model}. In ${m.kind === 'Specialist' ? `the specialist ${m.name}` : m.kind === 'Router' ? 'the Router' : m.kind === 'Check' ? 'the Check' : 'the Model brick'}, pick one it has: ${where.models.join(', ')}.`
   }
   const paid = [...new Set(all.filter((m) => PAID.includes(m.provider)).map((m) => m.provider))]
   if (paid.length && !paidOk) return `Runs on ${paid.join(' and ')} cost money: ${runs} runs make about ${runs * 3} model calls. Tick the box to go ahead.`

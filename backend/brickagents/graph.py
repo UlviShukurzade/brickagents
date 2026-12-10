@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
+from .runtime.knowledge import passages
 from .bricks import KINDS, defaults, ports_of
 
 NAME_OK = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
@@ -109,11 +110,11 @@ def analyze(graph: dict) -> Analysis:
         a.edges_bad.append(eid)
         a.issues.append(why)
 
-    tasks, stops, models = d.of("Task"), d.of("Stop"), d.of("Model")
+    tasks, stops, models = d.of("Task") + d.of("Conversation"), d.of("Stop"), d.of("Model")
     if not tasks:
-        a.issues.append("Add a Task: it's where every run starts.")
-    for extra in tasks[1:]:
-        err(extra, "Use one Task. Every run starts from a single task.")
+        a.issues.append("Add a Task or a Conversation: it's where every run starts.")
+    for extra in tasks if len(tasks) > 1 else []:      # every one of them: which to remove is the person's choice
+        err(extra, "Use one Task or one Conversation. Every run starts from a single place.")
     if not models:
         a.issues.append("Add a Model: it's the part that reads and decides.")
     if not stops:
@@ -125,10 +126,13 @@ def analyze(graph: dict) -> Analysis:
                                          for s in srcs])
 
     for nid in tasks[:1]:
-        if not str(d.params[nid].get("task", "")).strip():
+        if d.nodes[nid].get("type") == "Conversation":
+            if not conversation_messages(d.params[nid]):
+                err(nid, "Write what the person says, one message per line.")
+        elif not str(d.params[nid].get("task", "")).strip():
             warn(nid, "Write the task: it's the first thing the model reads.")
         if not d.out.get((nid, "next")):
-            err(nid, "Connect the Task to a Model, so the run has somewhere to start.")
+            err(nid, f"Connect the {KINDS[d.nodes[nid]['type']].label} to a Model, so the run has somewhere to start.")
 
     def same_names(nid):
         names = [d.params[t].get("name") for t in d.out.get((nid, "tools"), [])]
@@ -145,9 +149,11 @@ def analyze(graph: dict) -> Analysis:
         elif nid not in finishes:
             err(nid, "Nothing it says ever reaches a Stop, so the run could never end.")
         if tasks and nid not in reached:
-            warn(nid, "Nothing leads here from the Task, so it never runs.")
+            warn(nid, "Nothing leads here from the start, so it never runs.")
         if len(d.into.get((nid, "memory"), [])) > 1:
             err(nid, "One Memory per model: it can only be sent one history.")
+        if len(d.into.get((nid, "knowledge"), [])) > 1:
+            err(nid, "One Documents brick per model: put all the text in one.")
         same_names(nid)
         if not str(p.get("instructions", "")).strip():
             warn(nid, "No instructions: it only gets the task.")
@@ -191,10 +197,38 @@ def analyze(graph: dict) -> Analysis:
         outs = [p for p in ports_of(d.nodes[nid]) if p.dir == "out"]
         if len(outs) < 2:
             err(nid, "Add a way out besides “otherwise”: one per line, like refund: refund.")
+        if d.params[nid].get("decides") == "a model":
+            if not str(d.params[nid].get("model", "")).strip():
+                err(nid, "Choose which model decides.")
+            vague = [ln.partition(":")[0].strip() for ln in str(d.params[nid].get("routes", "")).splitlines()
+                     if ln.strip() and not ln.partition(":")[2].strip()]
+            if vague:
+                warn(nid, f"Say what “{vague[0]}” is for: the model only knows each way out from what you write.")
         for p in outs:
             if not d.out.get((nid, p.id)):
                 err(nid, f"Way out “{p.label}” isn't connected.")
                 break
+
+    for nid in d.of("Documents"):
+        if not passages(d.params[nid].get("documents", "")):
+            err(nid, "Paste some text: each paragraph becomes a passage the search can pick.")
+        elif not d.out.get((nid, "out")):
+            warn(nid, "No model reads it. Connect it to a Model's documents port.")
+
+    for nid in d.of("Check"):
+        p = d.params[nid]
+        if not d.out.get((nid, "pass")):
+            err(nid, "Connect “pass”, so the run can go on.")
+        elif p.get("checks") == "a model":
+            if not str(p.get("question", "")).strip():
+                err(nid, "Write the yes/no question the model answers about the answer.")
+            elif not str(p.get("model", "")).strip():
+                err(nid, "Choose which model checks.")
+        elif not (str(p.get("must_contain", "")).strip() or str(p.get("must_not_contain", "")).strip()
+                  or p.get("json") or int(p.get("max_words") or 0)):
+            err(nid, "Say what it checks: words it must or mustn't contain, valid JSON, or at most N words.")
+        if not d.out.get((nid, "retry")) and not a.nodes[nid].error:
+            warn(nid, "“try again” isn't connected, so an answer that fails ends the run.")
 
     for nid in d.of("HumanCheck"):
         if not d.out.get((nid, "approve")):
@@ -223,23 +257,32 @@ def analyze(graph: dict) -> Analysis:
     return a
 
 
+def conversation_messages(params: dict) -> list[str]:
+    """A Conversation's messages: one per line, empty lines skipped."""
+    return [m.strip() for m in str(params.get("messages", "")).splitlines() if m.strip()]
+
+
 def compile_plan(graph: dict) -> dict:
     """Where the run goes from each brick. Raises CompileError if the design has errors."""
     a = analyze(graph)
     if not a.ok:
         raise CompileError(a)
     d = _Design(graph)
-    plan = {"start": d.out[(d.of("Task")[0], "next")][0], "nodes": {}}
+    plan = {"start": d.out[((d.of("Task") + d.of("Conversation"))[0], "next")][0], "nodes": {}}
     for nid, n in d.nodes.items():
         entry = {"type": n["type"], "params": d.params[nid]}
-        if n["type"] == "Task":
+        if n["type"] in ("Task", "Conversation"):
             entry["next"] = d.out[(nid, "next")][0]
         if n["type"] in ("Model", "Specialist"):
             entry["answer"] = (d.out.get((nid, "answer")) or [None])[0]
             entry["tools"] = d.out.get((nid, "tools"), [])
             entry["memory"] = (d.into.get((nid, "memory")) or [None])[0]
+            entry["knowledge"] = (d.into.get((nid, "knowledge")) or [None])[0]
         if n["type"] == "Router":
             entry["routes"] = {p.label: d.out[(nid, p.id)][0] for p in ports_of(n) if p.dir == "out"}
+        if n["type"] == "Check":
+            entry["pass"] = d.out[(nid, "pass")][0]
+            entry["retry"] = (d.out.get((nid, "retry")) or [None])[0]
         if n["type"] == "HumanCheck":
             entry["approve"] = d.out[(nid, "approve")][0]
             entry["reject"] = (d.out.get((nid, "reject")) or [None])[0]

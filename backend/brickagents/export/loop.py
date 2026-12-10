@@ -8,7 +8,8 @@ export tests check that the two send the same requests and take the same steps.
 from __future__ import annotations
 
 from ..runtime import context
-from ..runtime.rules import looks_like_text_tool_call, spec_of
+from ..runtime.rules import judge_instructions, looks_like_text_tool_call, route_instructions, spec_of
+from ..runtime.knowledge import passages, search
 from ..runtime.tools import check_args, run_tool
 from .state import RunState, TurnLimit
 
@@ -31,21 +32,27 @@ def model_loop(r: RunState, mid: str, message: str | None, *, thread: str | None
     tools = {r.bricks[t]["params"].get("name"): (t, spec_of(r.bricks[t])) for t in brick["tools"]}
     specs = [s for _, s in tools.values()]
     memory = r.bricks[brick["memory"]]["params"] if brick.get("memory") else None
+    docs = r.bricks[brick["knowledge"]]["params"] if brick.get("knowledge") else None
+    pool = passages(docs.get("documents", "")) if docs else []
     provider = r.provider(mid)
     where = {"brick": mid, "thread": thread, "parent": parent}
     first = True
     while True:
-        if r.turn >= r.max_turns:
+        if r.turn - r.turn0 >= r.max_turns:        # the Stop brick's limit, for each message the agent answers
             raise TurnLimit()
         r.turn += 1
         turn = r.turn
-        # what the model is sent: instructions, tools, and the conversation (as much as Memory keeps)
+        # with Documents: search them for the latest message, and paste the best passages in
+        found = search(pool, context.query_of(hist), int(docs.get("top", 2))) if docs else None
+        # what the model is sent: instructions, documents, tools, and the conversation (as much as Memory keeps)
         messages, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory,
                                              limit=int(p.get("context", 8192)),
-                                             opening="Request" if brick["type"] == "Specialist" else "Task")
+                                             opening="Request" if brick["type"] == "Specialist" else "Task",
+                                             found=[t for _, t in found] if found is not None else None)
         r.emit("step_started", node="model", turn=turn, **where)
         r.emit("sent", turn=turn, parts=parts, cut=cut, limit=int(p.get("context", 8192)),
-               est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}))
+               est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}),
+               **({"found": [i for i, _ in found]} if found is not None else {}))
         first = False
         reply = provider.chat(messages, specs, temperature=p.get("temperature"), seed=r.draw,
                               context=int(p.get("context", 8192)))
@@ -88,6 +95,33 @@ def model_loop(r: RunState, mid: str, message: str | None, *, thread: str | None
                    arguments=args if valid else c["arguments"], result=result, valid=valid, dry=dry,
                    thread=thread, parent=parent)
             hist.append({"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": result})
+
+
+def ask_model(r: RunState, rid: str, message: str, purpose: str) -> str:
+    """A Router or a Check that a model decides: one model call with its own instructions and the message.
+
+    It's a turn like any other: it counts toward the limit, and it's written down, marked with its purpose
+    ("route" or "check") so it is never taken for the agent's own answer."""
+    p = r.bricks[rid]["params"]
+    instructions = route_instructions(p) if purpose == "route" else judge_instructions(p)
+    if r.turn - r.turn0 >= r.max_turns:
+        raise TurnLimit()
+    r.turn += 1
+    turn = r.turn
+    limit = int(p.get("context", 8192))
+    messages, parts, cut = context.build(instructions, [], [{"role": "user", "content": message or ""}],
+                                         None, limit=limit, opening="Message" if purpose == "route" else "The answer")
+    where = {"brick": rid, "thread": rid, "parent": None, "purpose": purpose}
+    r.emit("step_started", node="model", turn=turn, **where)
+    r.emit("sent", turn=turn, parts=parts, cut=cut, limit=limit, est_tokens=sum(x["tokens"] for x in parts), **where)
+    reply = r.provider(rid).chat(messages, [], temperature=p.get("temperature"), seed=r.draw, context=limit)
+    r.emit("model_call_finished", turn=turn, text=reply.text, thinking=reply.thinking, tool_calls=[],
+           tool_call_as_text=False, prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens,
+           latency_ms=reply.latency_ms, finish_reason=reply.finish_reason, cached=reply.cached, **where)
+    r.totals["prompt_tokens"] += reply.prompt_tokens or 0
+    r.totals["completion_tokens"] += reply.completion_tokens or 0
+    r.totals["model_ms"] += reply.latency_ms
+    return reply.text
 
 
 def ask_in_terminal(brick: str, show: str) -> bool:

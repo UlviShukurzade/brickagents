@@ -62,6 +62,10 @@ def _short(text: str | None, n: int = 140) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+def times(n: int) -> str:
+    return {1: "once", 2: "twice"}.get(int(n), f"{n} times")
+
+
 def _error(c: dict) -> str:
     """Why the program refused a call, as the model was told it."""
     return str(c.get("result", "")).removeprefix("Error: ")
@@ -77,7 +81,8 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
     stop, turns = end.get("stop_reason"), int(end.get("turns") or 0)
     answer = end.get("answer")
     called = end.get("called") or []
-    own = [e for e in events if not e.get("parent")]                       # the asking model's own steps
+    # the agents' own steps: not inside a specialist, and not a Router's or a Check's own model call
+    own = [e for e in events if not e.get("parent") and not e.get("purpose")]
     replies = [e for e in own if e["type"] == "model_call_finished"]
     calls = [e for e in events if e["type"] == "tool_called" and e.get("valid", True)]
     rejected = [e for e in events if e["type"] == "tool_called" and not e.get("valid", True)]
@@ -111,9 +116,22 @@ def classify(events: list[dict], checks: dict, done: bool = False) -> dict:
                        f"({_error(c)}).")
             return {"passed": False, "group": "looped", "turn": loop[1].get("turn"), "why": why}
         most = turns if stop == "turn_limit" else checks["max_turns"]
-        why = (f"It was still going after {turns} turns, the most the Stop brick allows." if stop == "turn_limit"
-               else f"It took {turns} turns; the test allows {most}.")
+        said = [e for e in events if e["type"] == "user_said"]
+        if stop == "turn_limit" and said:      # a Conversation: the limit is for each message
+            started = max([0] + [e.get("turn", 0) for e in events if e["seq"] < said[-1]["seq"] and isinstance(e.get("turn"), int)])
+            why = (f"It was still going after {turns - started} turns on message {said[-1].get('index', 0) + 1}, "
+                   "the most the Stop brick allows for each message.")
+        else:
+            why = (f"It was still going after {turns} turns, the most the Stop brick allows." if stop == "turn_limit"
+                   else f"It took {turns} turns; the test allows {most}.")
         return {"passed": False, "group": "limit", "turn": turns, "why": why}
+
+    if stop == "check_failed":
+        last_check = next((e for e in reversed(events) if e["type"] == "checked"), {})
+        mine = [e for e in own if e["type"] == "model_call_finished"]
+        return {"passed": False, "group": "wrong_answer", "turn": (mine[-1] if mine else {}).get("turn"),
+                "why": f"Its answer never passed the Check ({times(last_check.get('fails', 0))}): "
+                       f"{str(last_check.get('reason', '')).rstrip('.')}."}
 
     banned = [c for c in calls if c.get("name") in (checks.get("must_not_call") or [])]
     if banned:

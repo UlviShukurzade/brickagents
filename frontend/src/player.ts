@@ -3,13 +3,14 @@
 // each tool step is held a little so you can see it, and the end is a single point.
 
 import type { LivePartial } from './api'
-import type { ModelCallFinished, PartKind, RunEvent, RunFinished, Sent, ToolCalled } from './events'
+import type { Checked, ModelCallFinished, PartKind, RunEvent, RunFinished, Sent, ToolCalled } from './events'
 
 export const TOOL_HOLD = 1.4 // seconds a tool step stays on screen (tools themselves answer instantly)
 
 /** What the parts are called in the trade, shown small next to the plain words. */
 export const TECH: Record<string, string> = {
   instructions: 'system prompt',
+  documents: 'retrieved context',
   tools: 'tool schemas',
   task: 'user message',
   user: 'user message',
@@ -20,9 +21,11 @@ const STEP_HOLD = 1.0 // a Router's choice or a person's answer
 
 type SegBase = { turn: number; start: number; end: number; brick: string | null; pending?: boolean; replayed?: boolean; parent?: string | null }
 export type Seg =
-  | (SegBase & { kind: 'model'; sent: Sent; fin: ModelCallFinished })
+  | (SegBase & { kind: 'model'; sent: Sent; fin: ModelCallFinished; purpose?: 'route' | 'check' | null })
   | (SegBase & { kind: 'tool'; call: ToolCalled })
-  | (SegBase & { kind: 'route'; route: string; target: string })
+  | (SegBase & { kind: 'route'; route: string; target: string; by?: 'model'; reply?: string })
+  | (SegBase & { kind: 'said'; message: string; index: number; of: number })
+  | (SegBase & { kind: 'check'; check: Checked })
   | (SegBase & { kind: 'waiting'; show: string })
   | (SegBase & { kind: 'human'; approved: boolean })
   | (SegBase & { kind: 'error'; message: string })
@@ -34,6 +37,7 @@ export type Move = { label: string; n: number; t: number }
 
 export type Run = {
   draw: number
+  task: string // what this run started from: the task, or a Conversation's messages one per line
   segs: Seg[]
   dur: number
   end: RunFinished
@@ -60,18 +64,20 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
   let tools: string[] = []
   let limit = 8192
   let maxTurns = 8
+  let task = ''
   let lastT = 0
   for (const e of events) {
     lastT = e.t
     const brick = e.brick ?? null
     if (e.type === 'run_started') {
       tools = e.tools
+      task = e.task_text
       limit = e.context
       maxTurns = e.max_turns
     } else if (e.type === 'sent') sent = e
     else if (e.type === 'model_call_finished' && sent) {
       const d = e.replayed ? 0.35 : Math.max(0.8, e.latency_ms / 1000) // turns that came back as they were flash by
-      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, brick, sent, fin: e, replayed: e.replayed, parent: e.parent ?? null })
+      segs.push({ kind: 'model', turn: e.turn, start: t, end: t + d, brick, sent, fin: e, replayed: e.replayed, parent: e.parent ?? null, purpose: e.purpose ?? null })
       sent = null
       t += d
     } else if (e.type === 'tool_called') {
@@ -79,8 +85,17 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
       segs.push({ kind: 'tool', turn: e.turn, start: t, end: t + hold, brick, call: e, replayed: e.replayed, parent: e.parent ?? null })
       t += hold
     } else if (e.type === 'routed') {
-      segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target })
+      segs.push({ kind: 'route', turn: 0, start: t, end: t + STEP_HOLD, brick, route: e.route, target: e.target, by: e.by, reply: e.reply })
       t += STEP_HOLD
+    } else if (e.type === 'user_said') {
+      // the person's next message arrives (a Conversation): it goes to the first model, from the start
+      const d = e.replayed ? 0.25 : STEP_HOLD
+      segs.push({ kind: 'said', turn: 0, start: t, end: t + d, brick: null, message: e.message, index: e.index, of: e.of, replayed: e.replayed })
+      t += d
+    } else if (e.type === 'checked') {
+      const d = e.replayed ? 0.25 : STEP_HOLD
+      segs.push({ kind: 'check', turn: 0, start: t, end: t + d, brick, check: e, replayed: e.replayed })
+      t += d
     } else if (e.type === 'waiting') waiting = e
     else if (e.type === 'human') {
       const d = waiting ? Math.max(STEP_HOLD, e.t - waiting.t) : STEP_HOLD
@@ -109,7 +124,7 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
         text: p?.text ?? '', thinking: p?.thinking ?? '', tool_calls: [], tool_call_as_text: false,
         prompt_tokens: null, completion_tokens: null, latency_ms: Math.round(elapsed * 1000), finish_reason: null,
       }
-      segs.push({ kind: 'model', turn: sent.turn, start: t, end: t + Math.max(0.3, elapsed), brick: sent.brick ?? null, sent, fin, pending: true })
+      segs.push({ kind: 'model', turn: sent.turn, start: t, end: t + Math.max(0.3, elapsed), brick: sent.brick ?? null, sent, fin, pending: true, purpose: sent.purpose ?? null })
       t += Math.max(0.3, elapsed)
     } else if (waiting) {
       segs.push({ kind: 'waiting', turn: 0, start: t, end: t + Math.max(0.3, elapsed), brick: waiting.brick ?? null, show: waiting.show, pending: true })
@@ -120,7 +135,7 @@ export function prep(events: RunEvent[], draw: number, live?: LiveInfo): Run {
     end = { seq: 0, t, type: 'run_finished', stop_reason: live ? 'stopped' : 'error', answer: null, passed: null, reasons: live ? [] : ['the recording is cut short'], turns: 0, seconds: t }
     if (!live) segs.push({ kind: 'done', turn: 0, start: t, end: t + 0.01, brick: null, fin: end })
   }
-  const run: Run = { draw, segs, dur: t, end, finished: finished || !live, moves: [], tools, limit, maxTurns }
+  const run: Run = { draw, task, segs, dur: t, end, finished: finished || !live, moves: [], tools, limit, maxTurns }
   run.moves = movesOf(run)
   if (!live) cache.set(events, run)
   return run
@@ -136,6 +151,7 @@ function movesOf(run: Run): Move[] {
   const out: Move[] = []
   for (const s of run.segs) {
     if (s.parent) continue
+    if (s.kind === 'model' && s.purpose) continue // a Router's or a Check's own call: the moves are the agents'
     if (s.kind === 'model') {
       const label = moveLabel(s)
       const prev = out[out.length - 1]
@@ -147,6 +163,13 @@ function movesOf(run: Run): Move[] {
     if (s.kind === 'error') out.push({ label: 'error', n: 1, t: s.end })
   }
   return out
+}
+
+/** In a Conversation, the turns before the message being answered at time c (the limit is per message). */
+export function turnsBefore(run: Run, c: number): number {
+  const said = [...run.segs].reverse().find((s) => s.kind === 'said' && s.start <= c)
+  if (!said) return 0
+  return Math.max(0, ...run.segs.filter((s): s is ModelSeg => s.kind === 'model' && s.start < said.start).map((s) => s.turn))
 }
 
 /** Where a run stands at time c. */
@@ -163,6 +186,7 @@ export type At = ReturnType<typeof at>
 // ---------------------------------------------------------------- what the model was sent
 export const PART: Record<PartKind, { color: string; label: string; hatch?: boolean }> = {
   instructions: { color: '#f4834a', label: 'Instructions' },
+  documents: { color: '#c8a27a', label: 'From the documents' },
   tools: { color: '#2fbfd0', label: 'Tool descriptions' },
   task: { color: '#94a3b8', label: 'Task' },
   user: { color: '#94a3b8', label: 'You' },
@@ -182,7 +206,7 @@ export function partsScaled(seg: ModelSeg): { total: number; parts: ScaledPart[]
   const k = total / est
   return { total, parts: parts.map((p) => ({ kind: p.kind, label: p.label, text: p.text, n: Math.max(1, Math.round(p.tokens * k)) })) }
 }
-export const historyParts = (parts: ScaledPart[]) => parts.filter((p) => p.kind !== 'instructions' && p.kind !== 'tools')
+export const historyParts = (parts: ScaledPart[]) => parts.filter((p) => p.kind !== 'instructions' && p.kind !== 'tools' && p.kind !== 'documents')
 
 export function argsText(a: unknown): string {
   if (a == null) return ''
@@ -209,7 +233,9 @@ export const stopWords = (e: RunFinished) =>
         ? 'you stopped it'
         : e.stop_reason === 'rejected'
           ? 'a person said no'
-          : 'something went wrong'
+          : e.stop_reason === 'check_failed'
+            ? 'its answer never passed the Check'
+            : 'something went wrong'
 
 // ---------------------------------------------------------------- ten runs: the tree
 export type TreeNode = {

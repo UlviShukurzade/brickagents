@@ -18,7 +18,9 @@ from ..graph import compile_plan
 from ..providers import Provider, ProviderError, for_model
 from . import context
 from .checks import check
-from .rules import looks_like_text_tool_call, route_for, spec_of, specialist_spec  # noqa: F401
+from .rules import (check_rule, judge_instructions, looks_like_text_tool_call, route_for, route_from_reply,  # noqa: F401
+                    route_instructions, spec_of, specialist_spec, verdict_from_reply)
+from .knowledge import passages, search
 from .tools import check_args, run_tool
 
 Emit = Callable[..., dict]
@@ -48,17 +50,27 @@ class Runner:
         self.stopped, self.partial = stopped, partial
         self.provider_for, self.wrap, self.expect = provider_for, wrap, expect
         self.resume = resume            # run again from a turn: see runtime/fork.py
-        task_node = next(n for n in self.nodes.values() if n["type"] == "Task")
-        self.task = task if task is not None else str(task_node["params"].get("task", ""))
+        start = next(n for n in self.nodes.values() if n["type"] in ("Task", "Conversation"))
+        self.conversation = start["type"] == "Conversation"
+        if self.conversation:
+            # a person's messages, one per line: each runs the flow from the start, the models remember the rest
+            lines = task.splitlines() if task is not None else str(start["params"].get("messages", "")).splitlines()
+            self.messages = [m.strip() for m in lines if m.strip()]
+            self.task = "\n".join(self.messages)
+        else:
+            self.task = task if task is not None else str(start["params"].get("task", ""))
+            self.messages = [self.task]
         stops = [n["params"].get("max_turns", 8) for n in self.nodes.values() if n["type"] == "Stop"]
         self.max_turns = int(min(stops) if stops else 8)
         self.histories: dict[str, list[dict]] = {}
         self.providers: dict[str, Provider] = {}
         self.turn = 0
+        self.turn0 = 0                  # the turn count when the current message arrived: the limit is per message
         self.totals = {"prompt_tokens": 0, "completion_tokens": 0, "model_ms": 0, "tool_calls": 0,
                        "invalid_tool_calls": 0, "text_tool_calls": 0, "dry": 0}
         self.called: list[str] = []
         self.asked: dict[str, int] = {}          # how many times each specialist has been asked
+        self.fails: dict[str, int] = {}          # how many times each Check has failed, for the current message
         self.started = dt.datetime.now(dt.timezone.utc)
         self.now = now or self.started.strftime("%A, %H:%M")      # what the clock tool says
 
@@ -89,7 +101,8 @@ class Runner:
                   max_turns=self.max_turns, dry_run=self.dry_run, recorded_at=self.started.isoformat(timespec="seconds"),
                   bricks={i: {"type": n["type"], "name": n["params"].get("name") or n["params"].get("model")}
                           for i, n in self.nodes.items()}, **forked)
-        current, message, answer, stop, stop_brick = first, self.task, None, "answered", None
+        answer, stop, stop_brick = None, "answered", None
+        start_at = 0
         if self.resume:
             # the turns before: as they happened (with the change), no model and no tool called
             for e in self.resume["prefix"]:
@@ -97,36 +110,73 @@ class Runner:
             self.histories = {k: [dict(m) for m in v] for k, v in self.resume["histories"].items()}
             self.called = list(self.resume["called"])
             self.asked = dict(self.resume.get("asked", {}))
+            self.fails = dict(self.resume.get("fails", {}))
             self.turn = self.resume["turn"]
-            current, message = self.resume["brick"], None
-            if current not in self.nodes or self.nodes[current]["type"] != "Model":
+            start_at = self.resume.get("exchange", 0)
+            if start_at >= len(self.messages):
+                raise ValueError(f"That turn answered message {start_at + 1}, but there are only {len(self.messages)} now.")
+            if self.resume["brick"] not in self.nodes or self.nodes[self.resume["brick"]]["type"] != "Model":
                 raise ValueError("The model that took that turn isn't in this design any more.")
         try:
-            while current:
-                self.check()
-                node = self.nodes[current]
-                kind = node["type"]
-                if kind == "Model":
-                    answer = self.model_loop(current, message)
-                    message, current = answer, node["answer"]
-                elif kind == "Router":
-                    route = route_for(node["params"], message)
-                    target = node["routes"][route]
-                    self.emit("routed", brick=current, route=route, target=target)
-                    current = target
-                elif kind == "HumanCheck":
-                    self.emit("waiting", brick=current, show=message)
-                    ok = self.ask_human(current, message)
-                    self.check()
-                    self.emit("human", brick=current, approved=ok)
-                    current = node["approve"] if ok else node["reject"]
-                    if current is None:
-                        stop = "rejected"
-                elif kind == "Stop":
-                    stop_brick = current
-                    break
+            for index in range(start_at, len(self.messages)):
+                if self.resume and index == start_at:          # going on from the turn it was run again from
+                    current, message = self.resume["brick"], None
+                    self.turn0 = self.resume.get("turn0", 0)
                 else:
-                    current = node.get("next")
+                    current, message = first, self.messages[index]
+                    self.turn0 = self.turn
+                    self.fails = {}
+                    if self.conversation:
+                        self.emit("user_said", message=message, index=index, of=len(self.messages))
+                stop_brick = None
+                while current:
+                    self.check()
+                    node = self.nodes[current]
+                    kind = node["type"]
+                    if kind == "Model":
+                        answer = self.model_loop(current, message)
+                        message, current = answer, node["answer"]
+                    elif kind == "Router":
+                        by_model = node["params"].get("decides") == "a model"
+                        reply = self.ask_model(current, message, "route") if by_model else None
+                        route = route_from_reply(node["params"], reply) if by_model else route_for(node["params"], message)
+                        target = node["routes"][route]
+                        self.emit("routed", brick=current, route=route, target=target,
+                                  **({"by": "model", "reply": reply} if by_model else {}))
+                        current = target
+                    elif kind == "Check":
+                        by_model = node["params"].get("checks") == "a model"
+                        ok, reason = (verdict_from_reply(self.ask_model(current, message, "check"))
+                                      if by_model else check_rule(node["params"], message))
+                        fails = self.fails[current] = self.fails.get(current, 0) + (not ok)
+                        tries = int(node["params"].get("tries", 2))
+                        seen = {"brick": current, "passed": ok, "reason": reason, "by": "model" if by_model else "rule",
+                                "fails": fails, "tries": tries}
+                        if ok:
+                            self.emit("checked", **seen)
+                            current = node["pass"]
+                        elif node["retry"] is None or fails >= tries:
+                            self.emit("checked", **seen)
+                            stop, current = "check_failed", None
+                        else:                  # the reason goes back, and the model tries again
+                            message = f"Your answer wasn't accepted: {reason.rstrip('.')}. Try again."
+                            self.emit("checked", **seen, feedback=message)
+                            current = node["retry"]
+                    elif kind == "HumanCheck":
+                        self.emit("waiting", brick=current, show=message)
+                        ok = self.ask_human(current, message)
+                        self.check()
+                        self.emit("human", brick=current, approved=ok)
+                        current = node["approve"] if ok else node["reject"]
+                        if current is None:
+                            stop = "rejected"
+                    elif kind == "Stop":
+                        stop_brick = current
+                        break
+                    else:
+                        current = node.get("next")
+                if stop != "answered":
+                    break
         except Stopped:
             stop = "stopped"
         except TurnLimit:
@@ -136,13 +186,42 @@ class Runner:
             stop = "error"
         final = answer if stop == "answered" else None
         verdict = check(self.expect, final, self.called, self.turn) if self.expect else {"passed": None, "reasons": []}
-        if self.expect and stop in ("turn_limit", "rejected"):
-            verdict = {"passed": False, "reasons": ["it hit the turn limit" if stop == "turn_limit" else "a person said no"]}
+        if self.expect and stop in ("turn_limit", "rejected", "check_failed"):
+            verdict = {"passed": False, "reasons": [{"turn_limit": "it hit the turn limit", "rejected": "a person said no",
+                                                     "check_failed": "its answer never passed the Check"}[stop]]}
         elif stop in ("error", "stopped"):
             verdict = {"passed": None, "reasons": []}    # a run that broke or was stopped isn't right or wrong
         return self.emit("run_finished", stop_reason=stop, answer=final, passed=verdict["passed"],
                          reasons=verdict["reasons"], turns=self.turn, called=self.called, totals=self.totals,
                          seconds=round(time.monotonic() - t0, 2), brick=stop_brick)
+
+    def ask_model(self, rid: str, message: str, purpose: str) -> str:
+        """A Router or a Check that a model decides: one model call, with its own instructions and the message.
+        It is a turn like any other (it counts toward the limit, and it is shown), marked with its purpose
+        ("route" or "check") so it is never taken for the agent's own answer."""
+        p = self.nodes[rid]["params"]
+        instructions = route_instructions(p) if purpose == "route" else judge_instructions(p)
+        self.check()
+        if self.turn - self.turn0 >= self.max_turns:
+            raise TurnLimit()
+        self.turn += 1
+        turn = self.turn
+        limit = int(p.get("context", 8192))
+        messages, parts, cut = context.build(instructions, [], [{"role": "user", "content": message or ""}],
+                                             None, limit=limit, opening="Message" if purpose == "route" else "The answer")
+        where = {"brick": rid, "thread": rid, "parent": None, "purpose": purpose}
+        self.emit("step_started", node="model", turn=turn, **where)
+        self.emit("sent", turn=turn, parts=parts, cut=cut, limit=limit, est_tokens=sum(x["tokens"] for x in parts), **where)
+        on_delta = (lambda t, th: self.partial(rid, turn, t, th)) if self.partial else None
+        r = self.provider(rid).chat(messages, [], temperature=p.get("temperature"), seed=self.draw, context=limit,
+                                    on_delta=on_delta)
+        self.emit("model_call_finished", turn=turn, text=r.text, thinking=r.thinking, tool_calls=[],
+                  tool_call_as_text=False, prompt_tokens=r.prompt_tokens, completion_tokens=r.completion_tokens,
+                  latency_ms=r.latency_ms, finish_reason=r.finish_reason, cached=r.cached, **where)
+        self.totals["prompt_tokens"] += r.prompt_tokens or 0
+        self.totals["completion_tokens"] += r.completion_tokens or 0
+        self.totals["model_ms"] += r.latency_ms
+        return r.text
 
     def model_loop(self, mid: str, message: str | None, *, thread: str | None = None, parent: str | None = None,
                    asked: str | None = None) -> str:
@@ -158,21 +237,27 @@ class Runner:
         tools = self.tools_of(mid)
         specs = [s for _, s in tools.values()]
         memory = self.nodes[self.nodes[mid]["memory"]]["params"] if self.nodes[mid]["memory"] else None
+        docs = self.nodes[self.nodes[mid]["knowledge"]]["params"] if self.nodes[mid].get("knowledge") else None
+        pool = passages(docs.get("documents", "")) if docs else []
         provider = self.provider(mid)
         where = {"brick": mid, "thread": thread, "parent": parent}
         first = True
         while True:
             self.check()
-            if self.turn >= self.max_turns:
+            if self.turn - self.turn0 >= self.max_turns:
                 raise TurnLimit()
             self.turn += 1
             turn = self.turn
+            # with Documents: search them for the latest message, and paste the best passages in
+            found = search(pool, context.query_of(hist), int(docs.get("top", 2))) if docs else None
             messages, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory,
                                                  limit=int(p.get("context", 8192)),
-                                                 opening="Request" if self.nodes[mid]["type"] == "Specialist" else "Task")
+                                                 opening="Request" if self.nodes[mid]["type"] == "Specialist" else "Task",
+                                                 found=[t for _, t in found] if found is not None else None)
             self.emit("step_started", node="model", turn=turn, **where)
             self.emit("sent", turn=turn, parts=parts, cut=cut, limit=int(p.get("context", 8192)),
-                      est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}))
+                      est_tokens=sum(x["tokens"] for x in parts), **where, **({"asked": asked} if first and asked is not None else {}),
+                      **({"found": [i for i, _ in found]} if found is not None else {}))
             first = False
             on_delta = (lambda t, th: self.partial(mid, turn, t, th)) if self.partial else None
             r = provider.chat(messages, specs, temperature=p.get("temperature"), seed=self.draw,
@@ -234,6 +319,15 @@ def run_to_list(graph: dict, **kw) -> list[dict]:
     return events
 
 
+def found_for(nodes: dict, mid: str, history: list[dict]) -> list[str] | None:
+    """The passages a model's Documents would paste in for this history (None: it has no documents)."""
+    node = nodes[mid]
+    if not node.get("knowledge"):
+        return None
+    docs = nodes[node["knowledge"]]["params"]
+    return [t for _, t in search(passages(docs.get("documents", "")), context.query_of(history), int(docs.get("top", 2)))]
+
+
 def move_of(calls: list[dict], text: str, tool_names: list[str]) -> str:
     """The model's choice on a turn, as the tree names it."""
     if calls:
@@ -257,6 +351,7 @@ def next_move(graph: dict, state: dict, *, draw: int, provider_for: Callable[[di
     memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
     limit = int(p.get("context", 8192))
     messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
+                                   found=found_for(nodes, mid, state["histories"].get(mid, [])),
                                    limit=limit)
     r = wrap(provider_for(p)).chat(messages, specs, temperature=p.get("temperature"), seed=draw, context=limit)
     return {"draw": draw, "move": move_of(r.tool_calls, r.text, [s["name"] for s in specs]), "text": r.text,
@@ -272,6 +367,7 @@ def ask_why(graph: dict, state: dict, *, provider_for: Callable[[dict], Provider
     specs = [spec_of(nodes[t]) for t in nodes[mid]["tools"]]
     memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
     messages, _, _ = context.build(str(p.get("instructions", "")), specs, state["histories"].get(mid, []), memory,
+                                   found=found_for(nodes, mid, state["histories"].get(mid, [])),
                                    limit=int(p.get("context", 8192)))
     question = ("Before you do anything: in one or two sentences, what will you do next, and why? "
                 + (f"Your tools are: {context.tool_summary(specs)}" if specs else "You have no tools."))

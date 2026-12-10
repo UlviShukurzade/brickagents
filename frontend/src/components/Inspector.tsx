@@ -346,8 +346,15 @@ function TurnView({ turn }: { turn: number }) {
           This turn is inside a specialist, which another model asked. Running again or changing one thing from here isn't possible yet: pick a turn of the model that asked it.
         </div>
       )}
-      {!seg.parent && !seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
-      {!seg.parent && !seg.pending && (frame.run.finished || !frame.live) && <WhyHere turn={turn} brick={segBrick(frame, seg)} instructions={seg.sent.parts.find((x) => x.kind === 'instructions')?.text ?? ''} />}
+      {seg.purpose && (
+        <div className="look">
+          {seg.purpose === 'route'
+            ? 'This turn is the Router asking a model which way to go. The model saw only the ways out and the message, nothing of the conversation.'
+            : 'This turn is the Check asking a model about the answer. The model saw only the question and the answer, nothing else.'}
+        </div>
+      )}
+      {!seg.parent && !seg.purpose && !seg.pending && (frame.run.finished || !frame.live) && <ForkBox turn={turn} />}
+      {!seg.parent && !seg.purpose && !seg.pending && (frame.run.finished || !frame.live) && <WhyHere turn={turn} brick={segBrick(frame, seg)} instructions={seg.sent.parts.find((x) => x.kind === 'instructions')?.text ?? ''} />}
       {cut.length > 0 && (
         <>
           <div className="section-title">Cut by Memory: not sent</div>

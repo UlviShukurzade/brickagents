@@ -73,10 +73,21 @@ export default function RunsPanel() {
                       <span>
                         Turn {s.turn}
                         {s.parent && <span className="chip-who"> · {specialistName(names, s.brick)}</span>}
+                        {s.purpose && <span className="chip-who"> · {s.purpose === 'route' ? 'Router' : 'Check'}</span>}
                       </span>
                       <span>{s.replayed ? 'as before' : `${(s.end - s.start).toFixed(1)} s`}</span>
                     </div>
-                    <div className="what">{!did ? (s.pending && s.fin.text ? 'Writing…' : 'Thinking…') : did === 'answer' ? 'Answers' : `→ ${did}`}</div>
+                    <div className="what">
+                      {!did
+                        ? s.pending && s.fin.text
+                          ? 'Writing…'
+                          : 'Thinking…'
+                        : s.purpose
+                          ? `${s.purpose === 'route' ? 'Picks' : 'Judges'}: “${s.fin.text.slice(0, 24)}”`
+                          : did === 'answer'
+                            ? 'Answers'
+                            : `→ ${did}`}
+                    </div>
                     <Bar parts={parts} total={total} />
                     <div className="t" style={{ marginTop: 3 }}>
                       <span>read ≈{fmtTok(total)} tokens</span>

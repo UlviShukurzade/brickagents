@@ -549,3 +549,21 @@ label.rc-row { cursor: pointer; }
 .sp-frame-label b { color: #f0d483; font-weight: 600; }
 .tt-fail-open { all: unset; display: flex; flex-direction: column; gap: 3px; cursor: pointer; }
 .tt-fail-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+
+/* the four newer bricks */
+:root { --k-knowledge: #c8a27a; }
+.handle.port-knowledge { border-color: var(--k-knowledge) !important; }
+.react-flow__edge.know .react-flow__edge-path { stroke: rgba(200,162,122,.6); stroke-dasharray: 2 4; }
+.react-flow__edge.know.flow .react-flow__edge-path { stroke: var(--k-knowledge) !important; }
+.b-msgs { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
+.b-msg { display: flex; gap: 6px; font-size: 12px; color: var(--muted); line-height: 1.35; }
+.b-msg-n { flex: none; width: 15px; height: 15px; border-radius: 50%; background: var(--panel-3); font-size: 10px; display: grid; place-items: center; color: var(--muted); }
+.b-msg-t { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.b-msg.now { color: var(--text); }
+.b-msg.now .b-msg-n { background: var(--c); color: #0e1015; }
+.b-msg.past { opacity: .55; }
+.b-passage { font-size: 11.5px; color: #e3cfb5; margin-top: 3px; line-height: 1.35; }
+.b-decides { font-size: 11.5px; color: var(--muted); margin: 1px 0 3px; }
+.brick.k-Conversation { width: 250px; }
+.brick.k-Documents { width: 240px; }
+.brick.k-Check { width: 230px; }

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FailGroup, Test, TestChecks, TestResult, TestTry } from '../api'
-import { anyPaid, modelProblem, modelsKey, useStore } from '../store'
+import { anyPaid, modelProblem, modelsKey, startText, useStore } from '../store'
 import { Field, Modal, Spinner } from './ui'
 
 /** The checks in plain words, like the backend's describe(). */
@@ -78,7 +78,7 @@ export function TestEditor({ initial, answer, onClose }: { initial: Omit<Test, '
         <Field label="Name">
           <input className="plain" value={name} onChange={(e) => setName(e.target.value)} placeholder="Two copies of Dune" />
         </Field>
-        <Field label="Task" help="What the agent is asked. It replaces the Task brick's words for this test only.">
+        <Field label="Task" help="What the agent is asked. It replaces the Task brick's words for this test only. For a Conversation: the person's messages, one per line.">
           <textarea className="plain" rows={3} value={task} onChange={(e) => setTask(e.target.value)} />
         </Field>
         <div className="section-title">Right if…</div>
@@ -146,7 +146,7 @@ export default function TestTab() {
   const suite = useStore((s) => s.suite)
   const design = useStore((s) => s.analysis?.design ?? '')
   const modelName = useStore((s) => String(s.nodes.find((n) => n.data.kind === 'Model')?.data.params.model ?? ''))
-  const buildTask = useStore((s) => String(s.nodes.find((n) => n.data.kind === 'Task')?.data.params.task ?? ''))
+  const buildTask = useStore((s) => startText(s.nodes))
   const [paidOk, setPaidOk] = useState(false)
   const [editing, setEditing] = useState<(Omit<Test, 'id'> & { id?: string }) | null>(null)
   const testCount = useStore((s) => s.project?.tests?.length ?? 0)
