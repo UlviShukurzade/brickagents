@@ -25,7 +25,8 @@ from .recorder import Cached
 from .runtime.fork import ForkError, state_before
 from .graph import compile_plan
 from .runtime import context
-from .runtime.rules import spec_of
+from .runtime.rules import (check_rule, judge_instructions, route_for, route_from_reply, route_instructions,
+                            spec_of, verdict_from_reply)
 from .runtime.runner import ask_why, found_for, move_of, next_move
 from .stats import verdict
 
@@ -36,31 +37,113 @@ def sentences(text: str) -> list[str]:
     return [s.strip() for s in _SPLIT.split(text or "") if s.strip()]
 
 
-def first_turn(graph: dict) -> tuple[dict, dict]:
-    """Before any run: the state just before the first model's first turn, and what it will be sent then.
-
-    Returns (state, preview). preview: {brick, parts, est_tokens, limit, every_turn, tools}. every_turn is what
-    the model is sent again on every turn whatever happens (its instructions, documents and tool descriptions)."""
-    plan = compile_plan(graph)
-    nodes, mid = plan["nodes"], plan["start"]
-    if nodes[mid]["type"] != "Model":
-        raise ForkError("The run doesn't start with a Model, so there's no first move to try.")
+def first_message(nodes: dict) -> str:
+    """What a run starts with: the Task's words, or a Conversation's first message."""
     start = next(n for n in nodes.values() if n["type"] in ("Task", "Conversation"))
     if start["type"] == "Conversation":
-        first = next((m.strip() for m in str(start["params"].get("messages", "")).splitlines() if m.strip()), "")
-    else:
-        first = str(start["params"].get("task", ""))
-    hist = [{"role": "user", "content": first}]
+        return next((m.strip() for m in str(start["params"].get("messages", "")).splitlines() if m.strip()), "")
+    return str(start["params"].get("task", ""))
+
+
+def walk_to_model(plan: dict, message: str, decide: Callable[[str, str, str], str] | None = None) -> dict:
+    """From where a run starts to its first Model, the way the runner goes: past Routers, Checks and Human checks.
+
+    A Router or a Check by a rule is decided by the words alone. One that a model decides needs that model:
+    decide(brick, message, purpose) asks it, as the runner would. Without decide, the walk stops there.
+    A Human check is taken as approved. Returns {brick: the Model reached or None, message: what it is sent,
+    path: the steps on the way, waits: the brick a model decides (when there was no decide),
+    ends: why the run ends before any Model, or None}."""
+    nodes = plan["nodes"]
+    current, path, fails = plan["start"], [], {}
+    out = lambda **kw: {"brick": None, "message": message, "path": path, "waits": None, "ends": None, **kw}
+    for _ in range(100):
+        node = nodes[current]
+        kind = node["type"]
+        if kind == "Model":
+            return out(brick=current)
+        if kind == "Router":
+            by_model = node["params"].get("decides") == "a model"
+            if by_model and decide is None:
+                return out(waits=current)
+            route = (route_from_reply(node["params"], decide(current, message, "route")) if by_model
+                     else route_for(node["params"], message))
+            path.append({"brick": current, "type": kind, "by": "model" if by_model else "rule", "route": route})
+            current = node["routes"][route]
+        elif kind == "Check":
+            by_model = node["params"].get("checks") == "a model"
+            if by_model and decide is None:
+                return out(waits=current)
+            ok, reason = (verdict_from_reply(decide(current, message, "check")) if by_model
+                          else check_rule(node["params"], message))
+            fails[current] = fails.get(current, 0) + (not ok)
+            path.append({"brick": current, "type": kind, "by": "model" if by_model else "rule", "passed": ok,
+                         "reason": reason})
+            if ok:
+                current = node["pass"]
+            elif node["retry"] is None or fails[current] >= int(node["params"].get("tries", 2)):
+                return out(ends=f"The task doesn't pass the Check ({reason.rstrip('.')}), so the run ends "
+                                "before any model is asked.")
+            else:                      # as the runner does: the reason goes on to the brick that tries again
+                message = f"Your answer wasn't accepted: {reason.rstrip('.')}. Try again."
+                current = node["retry"]
+        elif kind == "HumanCheck":
+            path.append({"brick": current, "type": kind, "approved": True})
+            current = node["approve"]
+        elif kind == "Stop":
+            last = path[-1] if path else {}
+            how = (f"the Router sends it its “{last['route']}” way, straight to a Stop" if last.get("type") == "Router"
+                   else "it goes straight to a Stop")
+            return out(ends=f"With this task, {how}, so no model is asked.")
+        else:
+            current = node.get("next")
+    raise ForkError("The run goes round in a loop before it reaches a Model.")
+
+
+def model_turn(nodes: dict, mid: str, message: str) -> tuple[dict, dict]:
+    """The state just before a Model's first turn, sent this message, and what it will be sent then."""
+    hist = [{"role": "user", "content": message}]
     p = nodes[mid]["params"]
     specs = [spec_of(nodes[t]) for t in nodes[mid]["tools"]]
     memory = nodes[nodes[mid]["memory"]]["params"] if nodes[mid]["memory"] else None
     limit = int(p.get("context", 8192))
-    _, parts, cut = context.build(str(p.get("instructions", "")), specs, hist, memory, limit=limit,
-                                  found=found_for(nodes, mid, hist))
+    _, parts, _ = context.build(str(p.get("instructions", "")), specs, hist, memory, limit=limit,
+                                found=found_for(nodes, mid, hist))
     every = sum(x["tokens"] for x in parts if x["kind"] in ("instructions", "documents", "tools"))
     preview = {"brick": mid, "parts": parts, "est_tokens": sum(x["tokens"] for x in parts), "limit": limit,
                "every_turn": every, "tools": [s["name"] for s in specs], "provider": p.get("provider")}
     return {"brick": mid, "histories": {mid: hist}, "called": [], "asked": {}, "prefix": []}, preview
+
+
+def first_turn(graph: dict) -> tuple[dict, dict]:
+    """Before any run: the state just before the first model's first turn, and what it will be sent then.
+
+    Returns (state, preview). preview: {brick, parts, est_tokens, limit, every_turn, tools, path, waits}. every_turn
+    is what the model is sent again on every turn whatever happens (its instructions, documents and tool
+    descriptions). path: the Routers, Checks and Human checks the run passes on the way (see walk_to_model).
+    No model is called: when a Router or a Check that a model decides comes first, brick is None and waits
+    names it (the first-move tries ask it)."""
+    plan = compile_plan(graph)
+    w = walk_to_model(plan, first_message(plan["nodes"]))
+    if w["ends"]:
+        raise ForkError(w["ends"])
+    if w["waits"]:
+        return {"brick": None}, {"brick": None, "parts": [], "est_tokens": 0, "limit": 0, "every_turn": 0, "tools": [],
+                                 "path": w["path"], "waits": w["waits"]}
+    state, preview = model_turn(plan["nodes"], w["brick"], w["message"])
+    return state, {**preview, "path": w["path"], "waits": None}
+
+
+def _decider(plan: dict, draw: int) -> Callable[[str, str, str], str]:
+    """Asks a Router's or a Check's model exactly what the runner asks it on this draw (Runner.ask_model)."""
+    def decide(rid: str, message: str, purpose: str) -> str:
+        p = plan["nodes"][rid]["params"]
+        instructions = route_instructions(p) if purpose == "route" else judge_instructions(p)
+        limit = int(p.get("context", 8192))
+        messages, _, _ = context.build(instructions, [], [{"role": "user", "content": message or ""}], None,
+                                       limit=limit, opening="Message" if purpose == "route" else "The answer")
+        return Cached(providers.for_model(p), draw, use_cache=True).chat(
+            messages, [], temperature=p.get("temperature"), seed=draw, context=limit).text
+    return decide
 
 
 def choice_at(events: list[dict], turn: int) -> str:
@@ -136,15 +219,22 @@ class Experiments:
     def get(self, eid: str) -> Experiment | None:
         return self.items.get(eid)
 
-    def _ask(self, exp: Experiment, graph: dict, state: dict, draws: list[int], on_move: Callable[[dict], None]):
-        """Ask the turn once per draw, a few at a time (two on a model on this computer)."""
+    def _ask(self, exp: Experiment, graph: dict, state: dict | Callable[[int], dict], draws: list[int],
+             on_move: Callable[[dict], None]):
+        """Ask the turn once per draw, a few at a time (two on a model on this computer).
+
+        state: the same for every draw, or worked out for each draw (when a model decides the way to the first
+        Model). A state with no brick is a draw that never reached a model: its `ended` move is passed on."""
         slots = slots_for(graph)
 
         def one(draw: int):
             if exp.stop.is_set():
                 return
             with slots:
-                m = next_move(graph, state, draw=draw, wrap=lambda p: Cached(p, draw, use_cache=True))
+                st = state(draw) if callable(state) else state
+                m = (st["ended"] if st.get("brick") is None else
+                     {**next_move(graph, st, draw=draw, wrap=lambda p: Cached(p, draw, use_cache=True)), "brick": st["brick"]})
+                m["path"] = st.get("path", [])
             with exp.lock:
                 exp.done += 1
                 on_move(m)
@@ -192,14 +282,37 @@ class Experiments:
         so an unchanged design comes back from the recording), and count what it does first."""
         state, preview = first_turn(graph)
         exp = Experiment("first", n)
-        exp.result = {"preview": preview, "n": n, "moves": [], "counts": {}}
+        # by_brick: the moves of each Model reached; picks: what a Router's or Check's model decided before it
+        exp.result = {"preview": preview, "n": n, "moves": [], "counts": {}, "by_brick": {}, "picks": {},
+                      "previews": {preview["brick"]: preview} if preview["brick"] else {}}
         draws = list(range(1, n + 1))
+        waits = preview["waits"]
+        if waits:
+            plan = compile_plan(graph)
+            first = first_message(plan["nodes"])
+
+            def state(draw: int) -> dict:
+                # each draw asks the deciding model first, as a run on that draw would, then the Model it leads to
+                w = walk_to_model(plan, first, _decider(plan, draw))
+                if w["brick"] is None:
+                    return {"brick": None, "path": w["path"], "ended": {"draw": draw, "move": "ended", "text": w["ends"]}}
+                st, pv = model_turn(plan["nodes"], w["brick"], w["message"])
+                with exp.lock:
+                    exp.result["previews"].setdefault(w["brick"], {**pv, "path": w["path"], "waits": None})
+                return {**st, "path": w["path"]}
 
         def work():
             def seen(m):
-                exp.result["moves"].append(_slim(m))
-                exp.result["counts"][m["move"]] = exp.result["counts"].get(m["move"], 0) + 1
-            self._ask(exp, graph, state, draws, seen)
+                r = exp.result
+                r["moves"].append(_slim(m))
+                r["counts"][m["move"]] = r["counts"].get(m["move"], 0) + 1
+                mine = r["by_brick"].setdefault(m.get("brick") or "", {})
+                mine[m["move"]] = mine.get(m["move"], 0) + 1
+                step = next((x for x in m.get("path", []) if x["brick"] == waits), None)
+                if step:
+                    pick = step.get("route") or ("passed" if step.get("passed") else "failed")
+                    r["picks"][pick] = r["picks"].get(pick, 0) + 1
+            self._ask(exp, graph, state if waits else {**state, "path": preview["path"]}, draws, seen)
             exp.result["moves"].sort(key=lambda m: m["draw"])
 
         self.items[exp.id] = exp
@@ -242,7 +355,7 @@ class Experiments:
 
 def _slim(m: dict) -> dict:
     return {"draw": m["draw"], "move": m["move"], "text": (m.get("text") or "")[:400],
-            "thinking": (m.get("thinking") or "")[:600], "cached": m.get("cached", False)}
+            "thinking": (m.get("thinking") or "")[:600], "cached": m.get("cached", False), "brick": m.get("brick")}
 
 
 experiments = Experiments()

@@ -111,9 +111,21 @@ export type Verdict = { p: number; words: string; level: 'clear' | 'maybe' | 'no
 export type WhyResult = { turn: number; choice: string; change: Change; change_words: string; n: number; control: Move[]; changed: Move[]; verdict: Verdict | null; reason: string | null }
 export type SweepRow = { index: number; sentence: string; changed: number; control: number; moves: string[]; p: number; words: string; level: string }
 export type SweepResult = { turn: number; choice: string; n: number; control: number | null; rows: SweepRow[] }
-/** Before any run: what the first model is sent on its first turn (every_turn: the part it's sent again every turn). */
-export type Preview = { brick: string; parts: Part[]; est_tokens: number; limit: number; every_turn: number; tools: string[]; provider?: string }
-export type FirstResult = { preview: Preview; n: number; counts: Record<string, number>; moves: { draw: number; move: string; text: string }[] }
+/** A Router, Check or Human check a run passes before its first Model, and what it decided. */
+export type PathStep = { brick: string; type: 'Router' | 'Check' | 'HumanCheck'; by?: 'rule' | 'model'; route?: string; passed?: boolean; reason?: string; approved?: boolean }
+/** Before any run: what the first model is sent on its first turn (every_turn: the part it's sent again every turn).
+ * path: what the run passes on the way to it. brick is null when a model decides the way first (waits names that brick). */
+export type Preview = { brick: string | null; parts: Part[]; est_tokens: number; limit: number; every_turn: number; tools: string[]; provider?: string; path?: PathStep[]; waits?: string | null }
+/** by_brick: the first moves of each Model reached ('' for tries that ended before any); picks: what the deciding model chose. */
+export type FirstResult = {
+  preview: Preview
+  n: number
+  counts: Record<string, number>
+  moves: { draw: number; move: string; text: string; brick: string | null }[]
+  by_brick?: Record<string, Record<string, number>>
+  picks?: Record<string, number>
+  previews?: Record<string, Preview>
+}
 export type ExperimentState = { id: string; kind: 'why' | 'sweep' | 'first'; status: 'running' | 'done' | 'error'; done: number; total: number; error: string | null; result: WhyResult & SweepResult }
 export type BatchState = { id: string; status: 'running' | 'waiting' | 'done'; offset: number; runs: RunState[] }
 
