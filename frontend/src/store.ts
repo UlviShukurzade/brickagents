@@ -381,30 +381,85 @@ export const useStore = create<State>((set, get) => ({
       for (const k of out(id, 'tools')) if (!placed.has(k)) h += lay(k, x + 400, y + top + h)
       return top + Math.max(300, h) + 22 + (d - 1) * 22 + 20
     }
+    // what comes before the Models: a Router, a Check or a Human check between the Task and a Model gets a row of its own above them
+    const between = ['Router', 'Check', 'HumanCheck']
+    const starts = nodes.filter((n) => ['Task', 'Conversation'].includes(n.data.kind)).map((n) => n.id)
+    const head = new Set<string>()
+    const ends: string[] = [] // their ways out that aren't a Model, like a Stop
+    const back = new Set<string>() // wires that go back up
+    const order: string[] = [] // each brick after the ones it leads to
+    const seen: Record<string, 'open' | 'done'> = {}
+    const visit = (id: string) => {
+      seen[id] = 'open'
+      for (const e of edges.filter((w) => w.source === id)) {
+        const k = kindOf(e.target) ?? ''
+        if (k === 'Model') continue
+        if (!between.includes(k)) {
+          if (!ends.includes(e.target)) ends.push(e.target)
+        } else if (seen[e.target] === 'open') back.add(e.id)
+        else if (!seen[e.target]) {
+          head.add(e.target)
+          visit(e.target)
+        }
+      }
+      seen[id] = 'done'
+      order.push(id)
+    }
+    starts.forEach((s) => seen[s] || visit(s))
+    const depth: Record<string, number> = {}
+    for (const id of [...order].reverse())
+      for (const e of edges) if (e.source === id && head.has(e.target) && !back.has(e.id)) depth[e.target] = Math.max(depth[e.target] ?? 0, (depth[id] ?? 0) + 1)
+    const rows = Math.max(0, ...Object.values(depth))
+    // the ways on, without the ones that go back or aside
+    const ahead = (id: string) => [...new Set(edges.filter((e) => e.source === id && !back.has(e.id) && e.sourceHandle !== 'retry' && e.sourceHandle !== 'reject').map((e) => e.target))]
+    // a brick that splits the run sits between the columns it leads to, so the Models come down far enough to clear their tools
+    const split = order.some((id) => ahead(id).length > 1)
+    const my = rows ? 190 + 170 * rows + (split ? 120 : 0) : 190
+    const dy = my - 190
+
+    // what follows a brick goes right under it; what follows a Check, a Router or a Human check too (a way back to a model doesn't)
+    const stack = (from: string[], x: number, y: number) => {
+      const below = [...from]
+      while (below.length) {
+        const next = below.shift()!
+        if (pos[next] || kindOf(next) === 'Model' || head.has(next)) continue
+        pos[next] = { x, y }
+        y += 170
+        const after = edges.filter((e) => e.source === next && e.sourceHandle !== 'retry').map((e) => e.target)
+        if (between.includes(kindOf(next) ?? '')) below.unshift(...after)
+      }
+    }
     let column = 280
     models.forEach((m) => {
       const mx = column
-      pos[m.id] = { x: mx, y: 190 }
+      pos[m.id] = { x: mx, y: my }
       const tools = out(m.id, 'tools')
-      let ty = tools.length === 1 ? 210 : 80
+      let ty = (tools.length === 1 ? 210 : 80) + dy
       for (const t of tools) if (!pos[t]) ty += lay(t, mx + 400, ty)
       // the next Model goes right of everything this one reaches (specialists' tools sit further out)
       column = Math.max(mx + MODEL_GAP, ...Object.values(pos).map((q) => q.x + 420))
-      into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 }))
-      into(m.id, 'knowledge').forEach((d) => (pos[d] ??= { x: mx - 300, y: 140 }))
-      into(m.id, 'in').forEach((t) => ['Task', 'Conversation'].includes(kindOf(t) ?? '') && (pos[t] ??= { x: mx + 20, y: 0 }))
-      let y = 550 // below the Model, with room for the pile it grows during a run
-      const below = [...out(m.id, 'answer')]
-      while (below.length) {
-        const next = below.shift()!
-        if (pos[next] || kindOf(next) === 'Model') continue
-        pos[next] = { x: mx + 20, y }
-        y += 170
-        // what follows a Check, a Router or a Human check goes right under it (a way back to a model doesn't)
-        const after = edges.filter((e) => e.source === next && e.sourceHandle !== 'retry').map((e) => e.target)
-        if (['Check', 'Router', 'HumanCheck'].includes(kindOf(next) ?? '')) below.unshift(...after)
-      }
+      into(m.id, 'memory').forEach((mem) => (pos[mem] ??= { x: mx - 300, y: 330 + dy }))
+      into(m.id, 'knowledge').forEach((d) => (pos[d] ??= { x: mx - 300, y: 140 + dy }))
+      stack(out(m.id, 'answer'), mx + 20, 550 + dy) // below the Model, with room for the pile it grows during a run
     })
+    // a way out that no Model leads to, like a Router's 'otherwise' to a Stop, gets a column of its own on the Models' row
+    for (const end of ends) {
+      if (pos[end]) continue
+      const x = models.length ? Math.max(...Object.values(pos).map((q) => q.x + 420)) : 300
+      stack([end], x, my)
+      column = Math.max(column, x + 420)
+    }
+    // then each brick before the Models goes over the middle of what it leads to, and the Task over that
+    const xs: Record<string, number> = {}
+    for (const id of order) {
+      const under = ahead(id)
+        .map((k) => (kindOf(k) === 'Model' ? (pos[k] ? pos[k].x + 20 : undefined) : head.has(k) ? xs[k] : pos[k]?.x))
+        .filter((v): v is number => v !== undefined)
+      if (under.length) xs[id] = (Math.min(...under) + Math.max(...under)) / 2
+    }
+    for (const id of [...order].reverse()) for (const k of ahead(id)) if (head.has(k)) xs[k] ??= xs[id]
+    const first = models.length ? pos[models[0].id].x + 20 : 300
+    for (const id of order) pos[id] ??= { x: xs[id] ?? first, y: head.has(id) ? 190 + 170 * (depth[id] - 1) : 0 }
     let spare = 0
     set({
       nodes: nodes.map((n) => ({ ...n, position: pos[n.id] ?? { x: column, y: 40 + 170 * spare++ } })),
